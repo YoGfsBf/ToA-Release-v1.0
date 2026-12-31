@@ -1,0 +1,44 @@
+# Original PS2 game data & extracted assets (NEVER commit)
+*.iso
+*.ISO
+*.cvm
+*.CVM
+*.irx
+*.IRX
+*.img
+*.IMG
+*.sfd
+*.SFD
+*.mp4
+*.MP4
+*.p2s
+*.P2S
+SLUS_213.86
+SYSTEM.CNF
+IRXARC.BIN
+
+# Build outputs & packaged binaries
+*.o
+*.a
+*.elf
+*.velf
+*.self
+*.bin
+*.vpk
+*.VPK
+*.sfo
+obj/
+build/
+
+# Logs, screenshots, frames & local backups
+rc_log*.txt
+*.log
+frames/
+screenshots/
+movies/
+*.tar
+*.tar.gz
+*.zip
+*.bak*
+.DS_Store
+Thumbs.db

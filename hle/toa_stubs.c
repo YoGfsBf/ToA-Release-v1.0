@@ -1,0 +1,1862 @@
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+#include "r5900_rt.h"
+extern void hle_logf(const char *fmt, ...);
+
+struct { uint32_t a; rc_fn f; } hle_extra_fns[1] = {{0, 0}};
+int hle_n_extra_fns = 0;
+
+const int hle_pz_nguest = 0;
+const uint32_t hle_pz_gaddr[1] = {0};
+const uint32_t hle_pz_gflags[1] = {0};
+const char *const hle_pz_gname[1] = {""};
+const int32_t hle_pz_gov[1] = {-1};
+
+int vita_gx_arena_mb = 4;
+int vita_gxdbg = 0;
+int vita_msaa = 0;
+int vita_screen_gxv = 0;
+int vita_shot_every = 0;
+int vita_shot_max = 0;
+int vita_show_fps = 1;
+int vita_w3d_audit = 0;
+int vita_w3d_mirror = 0;
+
+#ifdef HLE_HOST
+extern uint64_t hle_frame;
+uint16_t hle_dev_pad(uint8_t st[4]) {
+    (void)st;
+    /* Press Cross (0x4000) after Title Screen settles (frame 1210, 1270, 1340) */
+    if ((hle_frame >= 1210 && hle_frame <= 1222) ||
+        (hle_frame >= 1270 && hle_frame <= 1282) ||
+        (hle_frame >= 1340 && hle_frame <= 1352) || (hle_frame >= 1450 && (hle_frame % 90) < 10)) return 0x4000u;
+    return 0;
+}
+#endif
+
+/* Auto-registered MWo3 overlays (btl=1, skit=2, field=3, sfd=4) at 0x0064b880..0x006e0000 */
+extern rc_fn ov1_rc_lookup(uint32_t);
+extern rc_fn ov2_rc_lookup(uint32_t);
+extern rc_fn ov3_rc_lookup(uint32_t);
+extern rc_fn ov4_rc_lookup(uint32_t);
+void toa_overlay_init_if_needed(void)
+{
+    if (!rc_overlay_lo) {
+        rc_overlay_lookup[1] = ov1_rc_lookup;
+        rc_overlay_lookup[2] = ov2_rc_lookup;
+        rc_overlay_lookup[3] = ov3_rc_lookup;
+        rc_overlay_lookup[4] = ov4_rc_lookup;
+        rc_overlay_lo = 0x0064b880u;
+        rc_overlay_hi = 0x006e0000u;
+    }
+}
+
+/* Missing mid-function entry 0x00100230 (__gedf2: double >= compare) called by ov1 (Fang Blade) */
+extern void fn_00117530(R5900Ctx *c);
+void toa_fn_00100230(R5900Ctx *c)
+{
+    c->r[29].d[0] = SX32((uint32_t)c->r[29].d[0] + (uint32_t)-16);
+    rt_sd(c, (uint32_t)(c->r[29].d[0] + 0), c->r[31].d[0]);
+    c->r[31].d[0] = 0x00100240ull; fn_00117530(c);
+    c->r[31].d[0] = rt_ld(c, (uint32_t)(c->r[29].d[0] + 0));
+    c->r[2].d[0] = ((int64_t)c->r[2].d[0] < (int64_t)0ull);
+    c->r[2].d[0] = (c->r[2].d[0] ^ 0x1ull);
+    c->r[29].d[0] = SX32((uint32_t)c->r[29].d[0] + (uint32_t)16);
+}
+
+/* Pass 4D/4E/4F: Native ARM C hooks for Namco LZSS decompressor (fn_00335100 dispatcher +
+ * Mode 1 fn_00335560 & Mode 3 fn_003351e0). Wrapping fn_00335100 catches all cross-.o callers
+ * (fn_00335560/fn_003351e0 are called intra-.o from 0x00335170/0x0033518C). */
+extern void __real_fn_00335100(R5900Ctx *c);
+extern void __real_fn_00335560(R5900Ctx *c);
+extern void __real_fn_003351e0(R5900Ctx *c);
+static uint8_t s_lzss_init[4079];
+static uint8_t s_lzss_ring[4096];
+static int s_lzss_init_ready = 0;
+
+static void lzss_init_table(void)
+{
+    if (s_lzss_init_ready) return;
+    memset(s_lzss_init, 0, sizeof(s_lzss_init));
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint8_t *p = s_lzss_init + i * 8u;
+        p[0] = (uint8_t)i; p[1] = 0;
+        p[2] = (uint8_t)i; p[3] = 0;
+        p[4] = (uint8_t)i; p[5] = 0;
+        p[6] = (uint8_t)i; p[7] = 0;
+    }
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint8_t *p = s_lzss_init + 2048u + i * 7u;
+        p[0] = (uint8_t)i; p[1] = 0xFFu;
+        p[2] = (uint8_t)i; p[3] = 0xFFu;
+        p[4] = (uint8_t)i; p[5] = 0xFFu;
+        p[6] = (uint8_t)i;
+    }
+    s_lzss_init_ready = 1;
+}
+
+static inline uint8_t *lzss_guest_ptr(R5900Ctx *c, uint32_t va, uint32_t min_len)
+{
+    if (!c->ram) return NULL;
+    if ((va & 0xFFFFC000u) == 0x70000000u) {
+        uint32_t off = va & 0x3FFFu;
+        return (off + min_len <= 0x4000u) ? (c->ram + off) : NULL;
+    }
+    uint32_t off = va & 0x1FFFFFFFu;
+    return (off <= c->ram_mask && (uint64_t)off + min_len <= (uint64_t)c->ram_mask + 1ull) ? (c->ram + off) : NULL;
+}
+
+static void lzss_mode1_run(uint8_t *dst, const uint8_t *src, const uint8_t *src_end, uint8_t *ring)
+{
+    lzss_init_table();
+    memcpy(ring, s_lzss_init, 4078u);
+    uint32_t r = 0x0FEEu;
+    uint32_t flags = 0u;
+    while (src < src_end) {
+        flags >>= 1;
+        if (!(flags & 0x100u)) {
+            flags = (uint32_t)(*src++) | 0xFF00u;
+            if (src >= src_end) break;
+        }
+        if (flags & 1u) {
+            uint8_t b = *src++;
+            ring[r] = b;
+            r = (r + 1u) & 0xFFFu;
+            *dst++ = b;
+        } else {
+            uint32_t b0 = src[0];
+            uint32_t b1 = src[1];
+            src += 2;
+            uint32_t pos = b0 | ((b1 & 0xF0u) << 4);
+            uint32_t len = (b1 & 0x0Fu) + 3u;
+            for (uint32_t k = 0; k < len; k++) {
+                uint8_t b = ring[(pos + k) & 0xFFFu];
+                ring[r] = b;
+                r = (r + 1u) & 0xFFFu;
+                *dst++ = b;
+            }
+        }
+    }
+}
+
+static void lzss_mode3_run(uint8_t *dst, const uint8_t *src, const uint8_t *src_end, uint8_t *ring)
+{
+    lzss_init_table();
+    memcpy(ring, s_lzss_init, 4079u);
+    uint32_t r = 0x0FEFu;
+    uint32_t flags = 0u;
+    while (src < src_end) {
+        flags >>= 1;
+        if (!(flags & 0x100u)) {
+            flags = (uint32_t)(*src++) | 0xFF00u;
+            if (src >= src_end) break;
+        }
+        if (flags & 1u) {
+            uint8_t b = *src++;
+            ring[r] = b;
+            r = (r + 1u) & 0xFFFu;
+            *dst++ = b;
+        } else {
+            uint32_t b0 = src[0];
+            uint32_t b1 = src[1];
+            src += 2;
+            uint32_t pos = b0 | ((b1 & 0xF0u) << 4);
+            uint32_t t3  = (b1 & 0x0Fu) + 2u;
+            if (t3 < 17u) {
+                uint32_t len = t3 + 1u;
+                for (uint32_t k = 0; k < len; k++) {
+                    uint8_t b = ring[(pos + k) & 0xFFFu];
+                    ring[r] = b;
+                    r = (r + 1u) & 0xFFFu;
+                    *dst++ = b;
+                }
+            } else {
+                uint8_t b;
+                uint32_t count;
+                if (pos < 0x100u) {
+                    b = *src++;
+                    count = pos + 19u;
+                } else {
+                    b = (uint8_t)(pos & 0xFFu);
+                    count = (pos >> 8) + 3u;
+                }
+                for (uint32_t k = 0; k < count; k++) {
+                    ring[r] = b;
+                    r = (r + 1u) & 0xFFFu;
+                    *dst++ = b;
+                }
+            }
+        }
+    }
+}
+
+void __wrap_fn_00335100(R5900Ctx *c)
+{
+    uint32_t dst_va = (uint32_t)c->r[4].d[0];
+    uint32_t src_va = (uint32_t)c->r[5].d[0];
+    const uint8_t *hdr = lzss_guest_ptr(c, src_va, 9u);
+    if (!hdr) {
+        __real_fn_00335100(c);
+        return;
+    }
+    uint32_t mode = hdr[0];
+    if (mode != 0u && mode != 1u && mode != 3u) {
+        c->r[2].d[0] = (uint64_t)(int64_t)-1;
+        return;
+    }
+    uint32_t comp_size = (uint32_t)hdr[1] | ((uint32_t)hdr[2] << 8) |
+                         ((uint32_t)hdr[3] << 16) | ((uint32_t)hdr[4] << 24);
+    uint32_t uncomp_size = (uint32_t)hdr[5] | ((uint32_t)hdr[6] << 8) |
+                           ((uint32_t)hdr[7] << 16) | ((uint32_t)hdr[8] << 24);
+    if (comp_size > 0x02000000u || uncomp_size > 0x02000000u) {
+        __real_fn_00335100(c);
+        return;
+    }
+    const uint8_t *src = lzss_guest_ptr(c, src_va, 9u + comp_size);
+    uint32_t dst_need = uncomp_size ? uncomp_size : (mode == 0u ? comp_size : 1u);
+    uint8_t *dst = lzss_guest_ptr(c, dst_va, dst_need);
+    if (!src || !dst) {
+        __real_fn_00335100(c);
+        return;
+    }
+    const uint8_t *data = src + 9u;
+    if (mode == 0u) {
+        memmove(dst, data, comp_size);
+    } else if (mode == 1u) {
+        lzss_mode1_run(dst, data, data + comp_size, s_lzss_ring);
+    } else {
+        lzss_mode3_run(dst, data, data + comp_size, s_lzss_ring);
+    }
+    c->r[2].d[0] = 0ull;
+}
+
+void __wrap_fn_00335560(R5900Ctx *c)
+{
+    uint32_t dst_va  = (uint32_t)c->r[4].d[0];
+    uint32_t src_va  = (uint32_t)c->r[5].d[0];
+    uint32_t end_va  = (uint32_t)c->r[6].d[0];
+    uint32_t ring_va = (uint32_t)c->r[7].d[0];
+    uint32_t src_len = (end_va >= src_va) ? (end_va - src_va) : 0u;
+    uint8_t *dst  = lzss_guest_ptr(c, dst_va, 1u);
+    uint8_t *src  = lzss_guest_ptr(c, src_va, src_len);
+    uint8_t *ring = lzss_guest_ptr(c, ring_va, 4096u);
+    if (!dst || !src || !ring || end_va < src_va) {
+        __real_fn_00335560(c);
+        return;
+    }
+    lzss_mode1_run(dst, src, src + src_len, ring);
+}
+
+void __wrap_fn_003351e0(R5900Ctx *c)
+{
+    uint32_t dst_va  = (uint32_t)c->r[4].d[0];
+    uint32_t src_va  = (uint32_t)c->r[5].d[0];
+    uint32_t end_va  = (uint32_t)c->r[6].d[0];
+    uint32_t ring_va = (uint32_t)c->r[7].d[0];
+    uint32_t src_len = (end_va >= src_va) ? (end_va - src_va) : 0u;
+    uint8_t *dst  = lzss_guest_ptr(c, dst_va, 1u);
+    uint8_t *src  = lzss_guest_ptr(c, src_va, src_len);
+    uint8_t *ring = lzss_guest_ptr(c, ring_va, 4096u);
+    if (!dst || !src || !ring || end_va < src_va) {
+        __real_fn_003351e0(c);
+        return;
+    }
+    lzss_mode3_run(dst, src, src + src_len, ring);
+}
+
+/* Pass 4D: Native ARM C hook for SkCheckHeap (fn_0032afe0, ~10-13% of Overworld CPU).
+ * Retail-left-in heap validator that walks hd->allocated purely for debug asserts,
+ * then walks hd->free to sum (cell->size - 16) into $v0. Skip the O(N) allocated-list
+ * assert walk and compute the exact $v0 free-byte total directly in ARM C. */
+extern void __real_fn_0032afe0(R5900Ctx *c);
+void __wrap_fn_0032afe0(R5900Ctx *c)
+{
+    uint32_t gp = (uint32_t)c->r[28].d[0];
+    int32_t heap = (int32_t)c->r[4].d[0];
+    uint32_t rmask = c->ram_mask;
+    if (!c->ram || gp < 21728u || gp > rmask) {
+        __real_fn_0032afe0(c);
+        return;
+    }
+    uint32_t heap_arr  = rt_lw(c, gp - 21728u);
+    int32_t  num_heaps = (int32_t)rt_lw(c, gp - 21724u);
+    if (!heap_arr || heap < 0 || heap >= num_heaps) {
+        c->r[2].d[0] = (uint64_t)(int64_t)-1;
+        return;
+    }
+    uint32_t hd = heap_arr + (uint32_t)heap * 12u;
+    int32_t hd_size = (int32_t)rt_lw(c, hd);
+    if (hd_size < 0) {
+        c->r[2].d[0] = (uint64_t)(int64_t)-1;
+        return;
+    }
+    uint32_t cell = rt_lw(c, hd + 4u); /* hd->free */
+    uint32_t free_sum = 0u;
+    uint32_t guard = 0u;
+    while (cell) {
+        if (++guard > 65536u || cell > rmask - 16u || (cell & 15u)) {
+            __real_fn_0032afe0(c);
+            return;
+        }
+        uint32_t sz = rt_lw(c, cell + 8u);
+        free_sum += sz - 16u;
+        cell = rt_lw(c, cell + 4u);
+    }
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)free_sum;
+}
+
+/* Battle FPS Phase 2: PS2 EE D-cache flush/invalidate loops (SyncDCache/InvalidDCache).
+ * Each call iterated 64x executing 128 rt_fatal("mfc0") calls (~3.5% Core 0 in battle).
+ * Guest EE RAM on Vita is coherent normal ARM memory, so both are exact no-ops. */
+void __wrap_fn_00103830(R5900Ctx *c) { (void)c; }
+void __wrap_fn_001036f0(R5900Ctx *c) { (void)c; }
+
+/* Battle FPS Phase 2: Native ARM VFPv3 wrappers for PS2 EE libgcc fp-bit.c soft-double
+ * routines in main_004.c (~10%+ of Core 0 in spell-heavy battles). Calling convention
+ * verified from fn_00117090 (__muldf3): double args in r[4].d[0]/r[5].d[0], float in
+ * fpr[12].f, return in r[2].d[0]. */
+void __wrap_fn_00116fd0(R5900Ctx *c) /* __adddf3 */
+{
+    double a, b, r;
+    memcpy(&a, &c->r[4].d[0], 8);
+    memcpy(&b, &c->r[5].d[0], 8);
+    r = a + b;
+    memcpy(&c->r[2].d[0], &r, 8);
+}
+
+void __wrap_fn_00117028(R5900Ctx *c) /* __subdf3 */
+{
+    double a, b, r;
+    memcpy(&a, &c->r[4].d[0], 8);
+    memcpy(&b, &c->r[5].d[0], 8);
+    r = a - b;
+    memcpy(&c->r[2].d[0], &r, 8);
+}
+
+void __wrap_fn_001172e0(R5900Ctx *c) /* __divdf3 */
+{
+    double a, b, r;
+    memcpy(&a, &c->r[4].d[0], 8);
+    memcpy(&b, &c->r[5].d[0], 8);
+    r = a / b;
+    memcpy(&c->r[2].d[0], &r, 8);
+}
+
+void __wrap_fn_00117530(R5900Ctx *c) /* __cmpdf2 */
+{
+    double a, b;
+    memcpy(&a, &c->r[4].d[0], 8);
+    memcpy(&b, &c->r[5].d[0], 8);
+    int32_t r = (a < b) ? -1 : (a == b) ? 0 : 1; /* NaN -> +1, matches fn_00117430 */
+    c->r[2].d[0] = (uint64_t)(int64_t)r;
+}
+
+void __wrap_fn_00117580(R5900Ctx *c) /* __floatsidf */
+{
+    double r = (double)(int32_t)c->r[4].d[0];
+    memcpy(&c->r[2].d[0], &r, 8);
+}
+
+void __wrap_fn_00117630(R5900Ctx *c) /* __fixdfsi */
+{
+    double a;
+    memcpy(&a, &c->r[4].d[0], 8);
+    int32_t r = isnan(a) ? 0 : (a >= 2147483647.0) ? INT32_MAX : (a <= -2147483648.0) ? INT32_MIN : (int32_t)a;
+    c->r[2].d[0] = (uint64_t)(int64_t)r;
+}
+
+void __wrap_fn_00117758(R5900Ctx *c) /* __fixunsdfsi */
+{
+    double a;
+    memcpy(&a, &c->r[4].d[0], 8);
+    uint32_t r = (!(a > 0.0)) ? 0u : (a >= 4294967295.0) ? 0xFFFFFFFFu : (uint32_t)a;
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)r;
+}
+
+void __wrap_fn_00116b78(R5900Ctx *c) /* __extendsfdf2 */
+{
+    double r = (double)c->fpr[12].f;
+    memcpy(&c->r[2].d[0], &r, 8);
+}
+
+void __wrap_fn_00116bb8(R5900Ctx *c) /* __fixunssfsi */
+{
+    float a = c->fpr[12].f;
+    uint32_t r = (!(a > 0.0f)) ? 0u : (a >= 4294967295.0f) ? 0xFFFFFFFFu : (uint32_t)a;
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)r;
+}
+
+/* Batch 3C: Core 0 EE native ARM wrappers for top profiled hotspots in rc_log_latest.txt.
+ * 1) Inner/unrolled EE D-cache flush/invalidate loops (coherent ARM RAM -> exact no-ops):
+ *    - fn_00103840 (SyncDCache inner loop, ~3.8% Core 0)
+ *    - fn_00103700 (InvalidDCache inner loop, ~0.9% Core 0)
+ *    - fn_001063b0 / fn_00106404 (FlushCache / 512B DHWBIN loop, ~3.5-7.6% Core 0, 38 sites)
+ * 2) Standard C memory/string routines (1286 total call sites, ~15-20% Core 0):
+ *    - fn_00281d28 (memcpy, 206 sites), fn_00281dd8 (memmove, 7 sites),
+ *    - fn_00281ee0 (memset, 415 sites), fn_00281c90 (memcmp, 26 sites),
+ *    - fn_00284cc8 (strcmp, 534 sites), fn_00284e10 (strcpy, 98 sites). */
+void __wrap_fn_00103840(R5900Ctx *c) { (void)c; }
+void __wrap_fn_00103700(R5900Ctx *c) { (void)c; }
+void __wrap_fn_001063b0(R5900Ctx *c) { (void)c; }
+void __wrap_fn_00106404(R5900Ctx *c) { (void)c; }
+
+static inline uint8_t *ee_ram_ptr(R5900Ctx *c, uint32_t va, uint32_t len)
+{
+    if (!c->ram || (va & 0xDE000000u) != 0u) return NULL;
+    uint32_t off = va & 0x01FFFFFFu;
+    uint64_t lim = (uint64_t)c->ram_mask + 1ull;
+    if ((uint64_t)off + (uint64_t)len > lim) return NULL;
+    return c->ram + off;
+}
+
+extern void __real_fn_00281d28(R5900Ctx *c);
+void __wrap_fn_00281d28(R5900Ctx *c) /* memcpy(a0=dst, a1=src, a2=len) -> v0=dst */
+{
+    uint32_t dst_va = (uint32_t)c->r[4].d[0];
+    uint32_t src_va = (uint32_t)c->r[5].d[0];
+    uint32_t len    = (uint32_t)c->r[6].d[0];
+    if (len == 0u) { c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)dst_va; return; }
+    uint8_t *dst = ee_ram_ptr(c, dst_va, len);
+    const uint8_t *src = ee_ram_ptr(c, src_va, len);
+    if (!dst || !src) { __real_fn_00281d28(c); return; }
+    if (dst + len <= src || src + len <= dst) memcpy(dst, src, len);
+    else memmove(dst, src, len);
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)dst_va;
+}
+
+extern void __real_fn_00281dd8(R5900Ctx *c);
+void __wrap_fn_00281dd8(R5900Ctx *c) /* memmove(a0=dst, a1=src, a2=len) -> v0=dst */
+{
+    uint32_t dst_va = (uint32_t)c->r[4].d[0];
+    uint32_t src_va = (uint32_t)c->r[5].d[0];
+    uint32_t len    = (uint32_t)c->r[6].d[0];
+    if (len == 0u) { c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)dst_va; return; }
+    uint8_t *dst = ee_ram_ptr(c, dst_va, len);
+    const uint8_t *src = ee_ram_ptr(c, src_va, len);
+    if (!dst || !src) { __real_fn_00281dd8(c); return; }
+    memmove(dst, src, len);
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)dst_va;
+}
+
+extern void __real_fn_00281ee0(R5900Ctx *c);
+void __wrap_fn_00281ee0(R5900Ctx *c) /* memset(a0=dst, a1=val, a2=len) -> v0=dst */
+{
+    uint32_t dst_va = (uint32_t)c->r[4].d[0];
+    int      val    = (int)(c->r[5].d[0] & 0xFFu);
+    uint32_t len    = (uint32_t)c->r[6].d[0];
+    if (len == 0u) { c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)dst_va; return; }
+    uint8_t *dst = ee_ram_ptr(c, dst_va, len);
+    if (!dst) { __real_fn_00281ee0(c); return; }
+    memset(dst, val, len);
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)dst_va;
+}
+
+extern void __real_fn_00281c90(R5900Ctx *c);
+void __wrap_fn_00281c90(R5900Ctx *c) /* memcmp(a0=s1, a1=s2, a2=len) -> v0=diff */
+{
+    uint32_t s1_va = (uint32_t)c->r[4].d[0];
+    uint32_t s2_va = (uint32_t)c->r[5].d[0];
+    uint32_t len   = (uint32_t)c->r[6].d[0];
+    if (len == 0u) { c->r[2].d[0] = 0ull; return; }
+    const uint8_t *s1 = ee_ram_ptr(c, s1_va, len);
+    const uint8_t *s2 = ee_ram_ptr(c, s2_va, len);
+    if (!s1 || !s2) { __real_fn_00281c90(c); return; }
+    int r = memcmp(s1, s2, len);
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)r;
+}
+
+extern void __real_fn_00284cc8(R5900Ctx *c);
+void __wrap_fn_00284cc8(R5900Ctx *c) /* strcmp(a0=s1, a1=s2) -> v0=diff */
+{
+    uint32_t s1_va = (uint32_t)c->r[4].d[0];
+    uint32_t s2_va = (uint32_t)c->r[5].d[0];
+    const uint8_t *s1 = ee_ram_ptr(c, s1_va, 1u);
+    const uint8_t *s2 = ee_ram_ptr(c, s2_va, 1u);
+    if (!s1 || !s2) { __real_fn_00284cc8(c); return; }
+    const uint8_t *ram_end = c->ram + ((size_t)c->ram_mask + 1u);
+    while (s1 < ram_end && s2 < ram_end) {
+        uint8_t c1 = *s1++, c2 = *s2++;
+        if (c1 != c2 || c1 == 0u) {
+            c->r[2].d[0] = (uint64_t)(int64_t)((int32_t)c1 - (int32_t)c2);
+            return;
+        }
+    }
+    __real_fn_00284cc8(c);
+}
+
+extern void __real_fn_00284e10(R5900Ctx *c);
+void __wrap_fn_00284e10(R5900Ctx *c) /* strcpy(a0=dst, a1=src) -> v0=dst */
+{
+    uint32_t dst_va = (uint32_t)c->r[4].d[0];
+    uint32_t src_va = (uint32_t)c->r[5].d[0];
+    uint8_t *dst = ee_ram_ptr(c, dst_va, 1u);
+    const uint8_t *src = ee_ram_ptr(c, src_va, 1u);
+    if (!dst || !src) { __real_fn_00284e10(c); return; }
+    const uint8_t *ram_end = c->ram + ((size_t)c->ram_mask + 1u);
+    size_t max_src = (size_t)(ram_end - src);
+    size_t max_dst = (size_t)(ram_end - dst);
+    const uint8_t *nul = (const uint8_t *)memchr(src, 0, max_src);
+    if (!nul) { __real_fn_00284e10(c); return; }
+    size_t n = (size_t)(nul - src) + 1u;
+    if (n > max_dst) { __real_fn_00284e10(c); return; }
+    memmove(dst, src, n);
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)dst_va;
+}
+
+/* Batch 4A: Field dt 60 FPS (SLUS-21386 fn_0032e140)
+ * fn_0032e140 computes g_sys->dt (+0x6C) from g_sys->base_fps (+0x64) and
+ * g_sys->frame_skip (+0x68), then calls SetFrameInterval(frame_skip + 1)
+ * (0x001A60A8 -> *(uint8_t*)0x005D650C).
+ * When g_toa_60fps_field is enabled and the game requests frame_skip == 1
+ * (30 FPS field/town), override frame_skip to 0 so dt=1/60 and VBlank
+ * divider=1 stay in sync. Remember the original request so live overlay
+ * toggling takes effect immediately without leaving the current room. */
+#ifndef TOA_60FPS_ADAPTIVE
+#define TOA_60FPS_ADAPTIVE 1
+#endif
+#ifndef TOA_ADAPT60_FIX_ORIG_SKIP
+#define TOA_ADAPT60_FIX_ORIG_SKIP 1
+#endif
+
+volatile int g_toa_60fps_field = 0;
+static uint32_t s_gsys_va = 0u;
+static uint8_t  s_orig_frame_skip = 0u;
+static int      s_gsys_seen = 0;
+static int      s_we_wrote_zero = 0;
+
+static uint8_t  s_adapt_cur_skip = 0u;
+static uint32_t s_adapt_frames = 0u;
+static uint64_t s_adapt_t0_us = 0ull;
+static uint64_t s_adapt_slp0_us = 0ull;
+static int      s_adapt_bad = 0;
+static int      s_adapt_good = 0;
+static uint32_t s_adapt_hb = 0u;
+
+static void toa_set_field_skip_raw(uint8_t target_skip)
+{
+    extern uint8_t *hle_ram;
+    if (!hle_ram || !s_gsys_seen || s_orig_frame_skip != 1u) return;
+    uint32_t off = s_gsys_va & 0x01FFFFFFu;
+    if (off + 0x70u > 0x02000000u) return;
+
+    float base_fps = 60.0f;
+    memcpy(&base_fps, hle_ram + off + 0x64u, sizeof(float));
+    if (!(base_fps > 1.0f && base_fps <= 120.0f)) base_fps = 60.0f;
+
+    float new_dt = 1.0f / (base_fps / (float)(target_skip + 1u));
+    float new_scale = (60.0f / base_fps) * (float)(target_skip + 1u);
+    hle_ram[off + 0x68u] = target_skip;
+    memcpy(hle_ram + off + 0x6Cu, &new_dt, sizeof(float));
+    memcpy(hle_ram + off + 0x70u, &new_scale, sizeof(float));
+    hle_ram[0x005D650Cu] = (uint8_t)(target_skip + 1u);
+    s_adapt_cur_skip = target_skip;
+#if TOA_ADAPT60_FIX_ORIG_SKIP
+    s_we_wrote_zero = (target_skip == 0u) ? 1 : 0;
+#endif
+}
+
+static void toa_adapt_reset(uint8_t cur_skip)
+{
+    s_adapt_cur_skip = cur_skip;
+    s_adapt_frames = 0u;
+    s_adapt_t0_us = 0ull;
+    s_adapt_slp0_us = 0ull;
+    s_adapt_bad = 0;
+    s_adapt_good = 0;
+}
+
+extern void __real_fn_0032e140(R5900Ctx *c);
+void __wrap_fn_0032e140(R5900Ctx *c)
+{
+    uint32_t gp = (uint32_t)c->r[28].d[0];
+    uint32_t *gsys_ptr = (uint32_t *)ee_ram_ptr(c, gp - 0x54C4u, 4u);
+    if (gsys_ptr) {
+        uint32_t gsys = *gsys_ptr;
+        uint8_t *fs = ee_ram_ptr(c, gsys + 0x68u, 1u);
+        if (fs) {
+#if TOA_ADAPT60_FIX_ORIG_SKIP
+            uint8_t in_fs = *fs;
+            uint8_t prev_orig = s_orig_frame_skip;
+            uint8_t prev_cur = s_adapt_cur_skip;
+            if (in_fs == 1u) {
+                int new_area = (!s_gsys_seen || s_gsys_va != gsys || s_orig_frame_skip != 1u);
+                s_gsys_va = gsys;
+                s_orig_frame_skip = 1u;
+                s_gsys_seen = 1;
+                if (new_area) {
+                    /* Start 30 FPS fields/towns/overworld at skip=1 (100% speed from frame 1)
+                       and let ADAPT60 promote 30->60 only if the room sustains <15.5 ms/frame. */
+                    toa_adapt_reset(1u);
+                }
+                if (g_toa_60fps_field) {
+                    *fs = s_adapt_cur_skip;
+                    s_we_wrote_zero = (s_adapt_cur_skip == 0u) ? 1 : 0;
+                } else {
+                    s_we_wrote_zero = 0;
+                }
+            } else if (in_fs == 0u && s_we_wrote_zero && s_gsys_seen && gsys == s_gsys_va && s_orig_frame_skip == 1u) {
+                /* Do not clobber s_orig_frame_skip with our own *fs=0 override or reset ADAPT60 counters */
+                *fs = g_toa_60fps_field ? s_adapt_cur_skip : 1u;
+                s_we_wrote_zero = (*fs == 0u) ? 1 : 0;
+            } else {
+                s_gsys_va = gsys;
+                s_orig_frame_skip = in_fs;
+                s_gsys_seen = 1;
+                s_we_wrote_zero = 0;
+                toa_adapt_reset(in_fs);
+            }
+            static uint32_t s_cfg_log = 0u;
+            if (s_cfg_log < 12u || prev_orig != s_orig_frame_skip || prev_cur != s_adapt_cur_skip || in_fs != *fs) {
+                if (s_cfg_log < 40u) {
+                    s_cfg_log++;
+                    hle_logf("ADAPT60_CFG #%u: gsys=%08x in_fs=%u out_fs=%u orig=%u cur=%u we0=%d en=%d\n",
+                        s_cfg_log, gsys, (unsigned)in_fs, (unsigned)*fs,
+                        (unsigned)s_orig_frame_skip, (unsigned)s_adapt_cur_skip,
+                        s_we_wrote_zero, (int)g_toa_60fps_field);
+                }
+            }
+#else
+            s_gsys_va = gsys;
+            s_orig_frame_skip = *fs;
+            s_gsys_seen = 1;
+            if (g_toa_60fps_field && *fs == 1u) {
+                *fs = 0u;
+                toa_adapt_reset(0u);
+            } else {
+                toa_adapt_reset(*fs);
+            }
+#endif
+        }
+    }
+    __real_fn_0032e140(c);
+}
+
+void toa_apply_60fps_field_live(void)
+{
+    uint8_t target_skip = g_toa_60fps_field ? 0u : 1u;
+    toa_set_field_skip_raw(target_skip);
+    toa_adapt_reset(target_skip);
+}
+
+void toa_60fps_adaptive_tick(void)
+{
+#if TOA_60FPS_ADAPTIVE
+    extern double hle_host_seconds(void);
+    extern volatile uint64_t vita_pace_slept_us;
+    extern volatile int g_vita_turbo;
+    if (!g_toa_60fps_field || !s_gsys_seen || s_orig_frame_skip != 1u || g_vita_turbo) {
+        s_adapt_frames = 0u;
+        s_adapt_t0_us = 0ull;
+        return;
+    }
+    uint64_t now_us = (uint64_t)(hle_host_seconds() * 1e6);
+    uint64_t slp_now = vita_pace_slept_us;
+    if (s_adapt_t0_us == 0ull) {
+        s_adapt_t0_us = now_us;
+        s_adapt_slp0_us = slp_now;
+        s_adapt_frames = 0u;
+        return;
+    }
+    s_adapt_frames++;
+    if (s_adapt_frames < 15u) return;
+
+    uint64_t wall_us = (now_us > s_adapt_t0_us) ? (now_us - s_adapt_t0_us) : 0ull;
+    uint64_t slp_us  = (slp_now >= s_adapt_slp0_us) ? (slp_now - s_adapt_slp0_us) : 0ull;
+    uint64_t work_us = (wall_us > slp_us) ? ((wall_us - slp_us) / 15ull) : 0ull;
+    s_adapt_t0_us = now_us;
+    s_adapt_slp0_us = slp_now;
+    s_adapt_frames = 0u;
+
+    if (s_adapt_cur_skip == 0u) {
+        if (work_us > 18500ull) {
+            if (++s_adapt_bad >= 2) {
+                toa_set_field_skip_raw(1u);
+                s_adapt_bad = 0;
+                s_adapt_good = 0;
+                hle_logf("ADAPT60: 60->30 (work=%llu us wall=%llu us slp=%llu us)\n",
+                    (unsigned long long)work_us, (unsigned long long)(wall_us / 15ull), (unsigned long long)(slp_us / 15ull));
+            }
+        } else {
+            s_adapt_bad = 0;
+        }
+    } else {
+        if (work_us > 0ull && work_us < 15500ull) {
+            if (++s_adapt_good >= 2) {
+                toa_set_field_skip_raw(0u);
+                s_adapt_good = 0;
+                s_adapt_bad = 0;
+                hle_logf("ADAPT60: 30->60 (work=%llu us wall=%llu us slp=%llu us)\n",
+                    (unsigned long long)work_us, (unsigned long long)(wall_us / 15ull), (unsigned long long)(slp_us / 15ull));
+            }
+        } else {
+            s_adapt_good = 0;
+        }
+    }
+    if ((++s_adapt_hb % 8u) == 0u) {
+        hle_logf("ADAPT60_HB: skip=%u work=%llu us bad=%d good=%d\n",
+            (unsigned)s_adapt_cur_skip, (unsigned long long)work_us, s_adapt_bad, s_adapt_good);
+    }
+#endif
+}
+
+/* Batch 4A fix: Field walk/run animation threshold (SLUS-21386 fn_0021c320).
+ * Stock fn_0021c320 compares per-frame velocity magnitude against hardcoded 14.0f
+ * (30 FPS). At 60 FPS (dt=1/60, frame_scale=1.0f), per-frame displacement halves,
+ * so full stick tilt stays below 14.0f and triggers state 769 (Walk) instead of
+ * 770 (Run). Scale the 14.0f threshold by (0.5f * g_sys->frame_scale) -> 7.0f at 60 FPS. */
+extern void __real_fn_0021c320(R5900Ctx *c);
+extern void fn_002165e0(R5900Ctx *c);
+extern void fn_0018f830(R5900Ctx *c);
+extern void fn_00116b78(R5900Ctx *c);
+extern void fn_0027d530(R5900Ctx *c);
+extern void fn_00117700(R5900Ctx *c);
+void __wrap_fn_0021c320(R5900Ctx *c)
+{
+    if (!g_toa_60fps_field) {
+        __real_fn_0021c320(c);
+        return;
+    }
+    uint32_t obj_va = (uint32_t)c->r[4].d[0];
+    const uint8_t *op = ee_ram_ptr(c, obj_va, 64u);
+    if (!op) { __real_fn_0021c320(c); return; }
+
+    uint64_t saved_ra = c->r[31].d[0];
+    uint32_t f0;
+    memcpy(&f0, op + 0, 4u);
+    c->r[4].d[0]  = (uint64_t)(int64_t)(int32_t)f0;
+    c->r[31].d[0] = 0x0021c338ull;
+    fn_002165e0(c);
+    if (c->r[2].d[0] == 0ull) {
+        c->r[31].d[0] = saved_ra;
+        return;
+    }
+
+    op = ee_ram_ptr(c, obj_va, 64u);
+    if (!op) { c->r[31].d[0] = saved_ra; return; }
+    float v[3];
+    memcpy(v, op + 48, 12u);
+    float spd = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+
+    float fscale = 2.0f;
+    uint32_t gsys_va = s_gsys_va;
+    if (!gsys_va) {
+        uint32_t gp = (uint32_t)c->r[28].d[0];
+        const uint8_t *gsys_p = ee_ram_ptr(c, gp - 0x54C4u, 4u);
+        if (gsys_p) memcpy(&gsys_va, gsys_p, 4u);
+    }
+    if (gsys_va) {
+        const uint8_t *sc_p = ee_ram_ptr(c, gsys_va + 0x70u, 4u);
+        if (sc_p) memcpy(&fscale, sc_p, sizeof(float));
+    }
+    extern uint8_t *hle_ram;
+    uint8_t vdiv = hle_ram ? hle_ram[0x005D650Cu] : 2u;
+    float run_thresh = 14.0f;
+    if (fscale > 0.25f && fscale <= 2.5f) {
+        run_thresh = 14.0f * (0.5f * fscale);
+    } else if (vdiv == 1u) {
+        run_thresh = 7.0f;
+    }
+
+    uint32_t state;
+    if (spd < 0.01f)            state = 768u; /* Idle */
+    else if (spd < run_thresh)  state = 769u; /* Walk */
+    else                        state = 770u; /* Run */
+
+    static uint32_t s_walk_dbg = 0;
+    if (spd > 0.1f && s_walk_dbg < 10u) {
+        s_walk_dbg++;
+        hle_logf("WALK_DBG #%u: spd=%.2f fscale=%.2f thresh=%.2f state=%u vdiv=%u\n",
+                 s_walk_dbg, spd, fscale, run_thresh, state, (unsigned)vdiv);
+    }
+
+    uint32_t vtbl_va;
+    memcpy(&vtbl_va, op + 4, 4u);
+    const uint8_t *vp = ee_ram_ptr(c, vtbl_va + 104u, 4u);
+    if (vp) {
+        uint32_t fn_va;
+        memcpy(&fn_va, vp, 4u);
+        c->r[4].d[0]  = (uint64_t)(int64_t)(int32_t)obj_va;
+        c->r[5].d[0]  = (uint64_t)(int64_t)(int32_t)state;
+        c->r[25].d[0] = (uint64_t)(int64_t)(int32_t)fn_va;
+        c->r[31].d[0] = 0x0021c3c0ull;
+        rc_dispatch(c, fn_va);
+    }
+    c->r[31].d[0] = saved_ra;
+}
+
+/* Core 0 FPS Pass: Native ARM VFP/NEON wrappers for hottest field/battle leaf math
+ * (profiled in Tataroo Valley & Fabre Manor via vita_sampler):
+ *  - fn_0018baf0 (56 sites): 4x3 VU0 affine matrix multiply (replaces 13 vu0_fmac calls)
+ *  - fn_0018bb70 (4 sites):  in-place 4x3 matrix copy / mul (mode 0/1/2)
+ *  - fn_0018f830 (60 sites): 3D vector length sqrtf(x^2 + y^2 + z^2)
+ *  - fn_0018f860 (2 sites):  2D vector length sqrtf(x^2 + y^2)
+ *  - fn_00291e90 (octree):   sphere-sphere overlap test
+ *  - fn_00291f10 (octree):   ray-triangle backface dot-product gate
+ *  - fn_001c00d0 (19 sites): per-draw texture table lookup (called 2x by fn_00332720) */
+static inline void toa_mat43_mul(R5900Ctx *c, uint8_t *dst_b, const uint8_t *a_b, const uint8_t *b_b)
+{
+    uint32_t w0_a, w0_b;
+    memcpy(&w0_a, a_b + 12, 4);
+    memcpy(&w0_b, b_b + 12, 4);
+    uint32_t flags = w0_a & w0_b;
+    float out[16];
+#ifdef __ARM_NEON
+    float32x4_t b0 = vld1q_f32((const float *)(b_b + 0));
+    float32x4_t b1 = vld1q_f32((const float *)(b_b + 16));
+    float32x4_t b2 = vld1q_f32((const float *)(b_b + 32));
+    float32x4_t b3 = vld1q_f32((const float *)(b_b + 48));
+    const float *af = (const float *)a_b;
+    float32x4_t r0 = vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(b0, af[0]),  b1, af[1]),  b2, af[2]);
+    float32x4_t r1 = vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(b0, af[4]),  b1, af[5]),  b2, af[6]);
+    float32x4_t r2 = vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(b0, af[8]),  b1, af[9]),  b2, af[10]);
+    float32x4_t r3 = vaddq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(b0, af[12]), b1, af[13]), b2, af[14]), b3);
+    vst1q_f32(out + 0,  r0);
+    vst1q_f32(out + 4,  r1);
+    vst1q_f32(out + 8,  r2);
+    vst1q_f32(out + 12, r3);
+#else
+    float a[16], b[16];
+    memcpy(a, a_b, 64);
+    memcpy(b, b_b, 64);
+    for (int row = 0; row < 3; row++) {
+        float ax = a[row * 4 + 0], ay = a[row * 4 + 1], az = a[row * 4 + 2];
+        out[row * 4 + 0] = b[0] * ax + b[4] * ay + b[8]  * az;
+        out[row * 4 + 1] = b[1] * ax + b[5] * ay + b[9]  * az;
+        out[row * 4 + 2] = b[2] * ax + b[6] * ay + b[10] * az;
+    }
+    {
+        float ax = a[12], ay = a[13], az = a[14];
+        out[12] = b[0] * ax + b[4] * ay + b[8]  * az + b[12];
+        out[13] = b[1] * ax + b[5] * ay + b[9]  * az + b[13];
+        out[14] = b[2] * ax + b[6] * ay + b[10] * az + b[14];
+    }
+#endif
+    memcpy(&out[3],  &flags, 4);
+    memcpy(&out[7],  &c->vu0.vf[10].w[3], 4);
+    memcpy(&out[11], &c->vu0.vf[11].w[3], 4);
+    memcpy(&out[15], &c->vu0.vf[12].w[3], 4);
+    memcpy(dst_b, out, 64);
+}
+
+extern void __real_fn_0018baf0(R5900Ctx *c);
+void __wrap_fn_0018baf0(R5900Ctx *c)
+{
+    uint32_t dst_va = (uint32_t)c->r[4].d[0];
+    uint32_t a_va   = (uint32_t)c->r[5].d[0];
+    uint32_t b_va   = (uint32_t)c->r[6].d[0];
+    uint8_t *dst = ee_ram_ptr(c, dst_va & ~15u, 64u);
+    const uint8_t *a = ee_ram_ptr(c, a_va & ~15u, 64u);
+    const uint8_t *b = ee_ram_ptr(c, b_va & ~15u, 64u);
+    if (!dst || !a || !b || ((dst_va | a_va | b_va) & 15u) != 0u) {
+        __real_fn_0018baf0(c);
+        return;
+    }
+    toa_mat43_mul(c, dst, a, b);
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)dst_va;
+}
+
+extern void __real_fn_0018bb70(R5900Ctx *c);
+void __wrap_fn_0018bb70(R5900Ctx *c)
+{
+    uint32_t dst_va = (uint32_t)c->r[4].d[0];
+    uint32_t src_va = (uint32_t)c->r[5].d[0];
+    uint32_t mode   = (uint32_t)c->r[6].d[0];
+    if (mode > 2u || ((dst_va | src_va) & 15u) != 0u) {
+        __real_fn_0018bb70(c);
+        return;
+    }
+    uint8_t *dst = ee_ram_ptr(c, dst_va, 64u);
+    const uint8_t *src = ee_ram_ptr(c, src_va, 64u);
+    if (!dst || !src) {
+        __real_fn_0018bb70(c);
+        return;
+    }
+    if (mode == 0u) memmove(dst, src, 64u);
+    else if (mode == 1u) toa_mat43_mul(c, dst, src, dst);
+    else toa_mat43_mul(c, dst, dst, src);
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)dst_va;
+}
+
+extern void __real_fn_0018f830(R5900Ctx *c);
+void __wrap_fn_0018f830(R5900Ctx *c)
+{
+    uint32_t va = (uint32_t)c->r[4].d[0];
+    const uint8_t *p = ee_ram_ptr(c, va, 12u);
+    if (!p) { __real_fn_0018f830(c); return; }
+    float v[3];
+    memcpy(v, p, 12u);
+    c->fpr[0].f = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+extern void __real_fn_0018f860(R5900Ctx *c);
+void __wrap_fn_0018f860(R5900Ctx *c)
+{
+    uint32_t va = (uint32_t)c->r[4].d[0];
+    const uint8_t *p = ee_ram_ptr(c, va, 8u);
+    if (!p) { __real_fn_0018f860(c); return; }
+    float v[2];
+    memcpy(v, p, 8u);
+    c->fpr[0].f = sqrtf(v[0] * v[0] + v[1] * v[1]);
+}
+
+extern void __real_fn_00291e90(R5900Ctx *c);
+void __wrap_fn_00291e90(R5900Ctx *c)
+{
+    const uint8_t *p1 = ee_ram_ptr(c, (uint32_t)c->r[4].d[0], 12u);
+    const uint8_t *p2 = ee_ram_ptr(c, (uint32_t)c->r[5].d[0], 12u);
+    if (!p1 || !p2) { __real_fn_00291e90(c); return; }
+    float a[3], b[3];
+    memcpy(a, p1, 12u);
+    memcpy(b, p2, 12u);
+    float dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    float d = sqrtf(dx * dx + dy * dy + dz * dz);
+    float r = c->fpr[12].f + c->fpr[13].f;
+    c->fpr[0].f = d;
+    c->r[2].d[0] = (d <= r) ? 1ull : 0ull;
+}
+
+/* Core 0 FPS Pass 2: Native ARM ray-plane, ray-triangle, octree leaf raycast, & pool bitset
+ *  - fn_00292150: segment-plane intersection
+ *  - fn_00291f80: segment-triangle intersection (L_002920a4 ~2.9% Core 0)
+ *  - fn_0022cc40: octree leaf triangle raycast loop (L_0022cce0 ~16-18% Core 0!)
+ *  - fn_0018ceb0: pool allocator free + bitset byte-sum scan (L_0018cfc8 ~3.5% Core 0) */
+static inline int toa_seg_plane_hit(float out[3], const float p1[3], const float p2[3],
+                                    const float v0[3], const float n[3])
+{
+    float dx = p2[0] - p1[0], dy = p2[1] - p1[1], dz = p2[2] - p1[2];
+    float denom = dx * n[0] + dy * n[1] + dz * n[2];
+    if (denom == 0.0f) return 0;
+    float num = (p1[1] - v0[1]) * n[1] + (p1[0] - v0[0]) * n[0] + (p1[2] - v0[2]) * n[2];
+    float t = num / (-denom) + 1e-7f;
+    out[0] = p1[0] + dx * t;
+    out[1] = p1[1] + dy * t;
+    out[2] = p1[2] + dz * t;
+    if (t < 0.0f || t > 1.0f) return 2;
+    return 1;
+}
+
+static inline int toa_seg_tri_hit(float out[3], const float p1[3], const float p2[3],
+                                  const float v0[3], const float v1[3], const float v2[3],
+                                  const float n[3])
+{
+    if (toa_seg_plane_hit(out, p1, p2, v0, n) != 1) return 0;
+    const float *ea[3] = { v0, v1, v2 };
+    const float *eb[3] = { v1, v2, v0 };
+    for (int i = 0; i < 3; i++) {
+        float ex = eb[i][0] - ea[i][0], ey = eb[i][1] - ea[i][1], ez = eb[i][2] - ea[i][2];
+        float qx = out[0]   - ea[i][0], qy = out[1]   - ea[i][1], qz = out[2]   - ea[i][2];
+        float cx = ey * qz - ez * qy;
+        float cy = ez * qx - ex * qz;
+        float cz = ex * qy - ey * qx;
+        if (cx * n[0] + cy * n[1] + cz * n[2] < 0.0f) return 0;
+    }
+    return 1;
+}
+
+extern void __real_fn_00292150(R5900Ctx *c);
+void __wrap_fn_00292150(R5900Ctx *c)
+{
+    uint8_t *po = ee_ram_ptr(c, (uint32_t)c->r[4].d[0], 12u);
+    const uint8_t *p1 = ee_ram_ptr(c, (uint32_t)c->r[5].d[0], 12u);
+    const uint8_t *p2 = ee_ram_ptr(c, (uint32_t)c->r[6].d[0], 12u);
+    const uint8_t *pv = ee_ram_ptr(c, (uint32_t)c->r[7].d[0], 12u);
+    const uint8_t *pn = ee_ram_ptr(c, (uint32_t)c->r[8].d[0], 12u);
+    if (!po || !p1 || !p2 || !pv || !pn) { __real_fn_00292150(c); return; }
+    float out[3], a[3], b[3], v0[3], n[3];
+    memcpy(a, p1, 12u); memcpy(b, p2, 12u); memcpy(v0, pv, 12u); memcpy(n, pn, 12u);
+    int res = toa_seg_plane_hit(out, a, b, v0, n);
+    if (res != 0) memcpy(po, out, 12u);
+    c->r[2].d[0] = (uint64_t)(uint32_t)res;
+}
+
+extern void __real_fn_00291f80(R5900Ctx *c);
+void __wrap_fn_00291f80(R5900Ctx *c)
+{
+    uint8_t *po = ee_ram_ptr(c, (uint32_t)c->r[4].d[0], 12u);
+    const uint8_t *p1 = ee_ram_ptr(c, (uint32_t)c->r[5].d[0], 12u);
+    const uint8_t *p2 = ee_ram_ptr(c, (uint32_t)c->r[6].d[0], 12u);
+    const uint8_t *q0 = ee_ram_ptr(c, (uint32_t)c->r[7].d[0], 12u);
+    const uint8_t *q1 = ee_ram_ptr(c, (uint32_t)c->r[8].d[0], 12u);
+    const uint8_t *q2 = ee_ram_ptr(c, (uint32_t)c->r[9].d[0], 12u);
+    const uint8_t *pn = ee_ram_ptr(c, (uint32_t)c->r[10].d[0], 12u);
+    if (!po || !p1 || !p2 || !q0 || !q1 || !q2 || !pn) { __real_fn_00291f80(c); return; }
+    float out[3], a[3], b[3], v0[3], v1[3], v2[3], n[3];
+    memcpy(a, p1, 12u); memcpy(b, p2, 12u);
+    memcpy(v0, q0, 12u); memcpy(v1, q1, 12u); memcpy(v2, q2, 12u); memcpy(n, pn, 12u);
+    int hit = toa_seg_tri_hit(out, a, b, v0, v1, v2, n);
+    if (hit) memcpy(po, out, 12u);
+    c->r[2].d[0] = (uint64_t)(uint32_t)hit;
+}
+
+extern void __real_fn_00291f10(R5900Ctx *c);
+void __wrap_fn_00291f10(R5900Ctx *c)
+{
+    uint8_t *po = ee_ram_ptr(c, (uint32_t)c->r[4].d[0], 12u);
+    const uint8_t *p1 = ee_ram_ptr(c, (uint32_t)c->r[5].d[0], 12u);
+    const uint8_t *p2 = ee_ram_ptr(c, (uint32_t)c->r[6].d[0], 12u);
+    const uint8_t *q0 = ee_ram_ptr(c, (uint32_t)c->r[7].d[0], 12u);
+    const uint8_t *q1 = ee_ram_ptr(c, (uint32_t)c->r[8].d[0], 12u);
+    const uint8_t *q2 = ee_ram_ptr(c, (uint32_t)c->r[9].d[0], 12u);
+    const uint8_t *pn = ee_ram_ptr(c, (uint32_t)c->r[10].d[0], 12u);
+    if (!po || !p1 || !p2 || !q0 || !q1 || !q2 || !pn) { __real_fn_00291f10(c); return; }
+    float a[3], b[3], n[3];
+    memcpy(a, p1, 12u); memcpy(b, p2, 12u); memcpy(n, pn, 12u);
+    float dot = (b[0] - a[0]) * n[0] + (b[1] - a[1]) * n[1] + (b[2] - a[2]) * n[2];
+    if (!(dot <= 0.0f)) {
+        c->r[2].d[0] = 0ull;
+        return;
+    }
+    float out[3], v0[3], v1[3], v2[3];
+    memcpy(v0, q0, 12u); memcpy(v1, q1, 12u); memcpy(v2, q2, 12u);
+    int hit = toa_seg_tri_hit(out, a, b, v0, v1, v2, n);
+    if (hit) memcpy(po, out, 12u);
+    c->r[2].d[0] = (uint64_t)(uint32_t)hit;
+}
+
+extern void __real_fn_0022cc40(R5900Ctx *c);
+void __wrap_fn_0022cc40(R5900Ctx *c)
+{
+    uint32_t oct_va = (uint32_t)c->r[4].d[0];
+    uint32_t out_va = (uint32_t)c->r[5].d[0];
+    uint32_t p1_va  = (uint32_t)c->r[6].d[0];
+    uint32_t p2_va  = (uint32_t)c->r[7].d[0];
+    uint32_t org_va = (uint32_t)c->r[8].d[0];
+    uint32_t mask   = (uint32_t)c->r[9].d[0] & 0xFFFFu;
+    uint32_t allow1 = (uint32_t)c->r[10].d[0];
+
+    const uint8_t *oct = ee_ram_ptr(c, oct_va, 28u);
+    uint8_t *outp      = ee_ram_ptr(c, out_va, 12u);
+    const uint8_t *p1p = ee_ram_ptr(c, p1_va, 12u);
+    const uint8_t *p2p = ee_ram_ptr(c, p2_va, 12u);
+    const uint8_t *ogp = ee_ram_ptr(c, org_va, 12u);
+    if (!oct || !outp || !p1p || !p2p || !ogp) { __real_fn_0022cc40(c); return; }
+
+    int8_t nleaves = (int8_t)oct[20];
+    if (nleaves == 0) { c->r[2].d[0] = 0ull; return; }
+    if (nleaves < 0) { __real_fn_0022cc40(c); return; }
+
+    uint32_t base_va, mesh_tbl_va;
+    memcpy(&base_va,     oct + 0, 4u);
+    memcpy(&mesh_tbl_va, oct + 4, 4u);
+    const uint8_t *leaf_arr = ee_ram_ptr(c, oct_va + 24u, (uint32_t)nleaves * 4u);
+    if (!leaf_arr) { __real_fn_0022cc40(c); return; }
+
+    float p1[3], p2[3], org[3];
+    memcpy(p1,  p1p, 12u);
+    memcpy(p2,  p2p, 12u);
+    memcpy(org, ogp, 12u);
+    float rdx = p2[0] - p1[0], rdy = p2[1] - p1[1], rdz = p2[2] - p1[2];
+
+    float best_d2 = -1.0f;
+    uint32_t best_ent_va = 0u;
+    float best_hit[3] = {0.0f, 0.0f, 0.0f};
+
+    for (int li = 0; li < (int)nleaves; li++) {
+        uint32_t lva;
+        memcpy(&lva, leaf_arr + li * 4, 4u);
+        const uint8_t *lhdr = ee_ram_ptr(c, lva, 64u);
+        if (!lhdr) { __real_fn_0022cc40(c); return; }
+        int16_t ntri;
+        memcpy(&ntri, lhdr, 2u);
+        if (ntri <= 0) continue;
+        uint32_t ent_base = lva + 64u;
+        const uint8_t *ents = ee_ram_ptr(c, ent_base, (uint32_t)ntri * 4u);
+        if (!ents) { __real_fn_0022cc40(c); return; }
+
+        for (int ti = 0; ti < (int)ntri; ti++) {
+            int16_t midx, tidx;
+            memcpy(&midx, ents + ti * 4 + 0, 2u);
+            memcpy(&tidx, ents + ti * 4 + 2, 2u);
+            const uint8_t *mesh = ee_ram_ptr(c, mesh_tbl_va + (uint32_t)((int32_t)midx * 24), 20u);
+            if (!mesh) { __real_fn_0022cc40(c); return; }
+            int8_t mtype = (int8_t)mesh[0];
+            if (mtype == 2) continue;
+            if (mtype == 1 && allow1 == 0u) continue;
+
+            uint32_t voff, noff, toff;
+            memcpy(&voff, mesh + 8,  4u);
+            memcpy(&noff, mesh + 12, 4u);
+            memcpy(&toff, mesh + 16, 4u);
+            const uint8_t *tri = ee_ram_ptr(c, base_va + toff + (uint32_t)((int32_t)tidx * 12), 12u);
+            if (!tri) { __real_fn_0022cc40(c); return; }
+            int16_t tflags;
+            memcpy(&tflags, tri + 8, 2u);
+            if (((uint32_t)(int32_t)tflags & mask) != 0u) continue;
+
+            int16_t i0, i1, i2, inrm;
+            memcpy(&i0,   tri + 0, 2u);
+            memcpy(&i1,   tri + 2, 2u);
+            memcpy(&i2,   tri + 4, 2u);
+            memcpy(&inrm, tri + 6, 2u);
+            const uint8_t *pn = ee_ram_ptr(c, base_va + noff + (uint32_t)((int32_t)inrm * 12), 12u);
+            if (!pn) { __real_fn_0022cc40(c); return; }
+            float n[3];
+            memcpy(n, pn, 12u);
+            if (!(rdx * n[0] + rdy * n[1] + rdz * n[2] <= 0.0f)) continue;
+
+            const uint8_t *q0 = ee_ram_ptr(c, base_va + voff + (uint32_t)((int32_t)i0 * 12), 12u);
+            const uint8_t *q1 = ee_ram_ptr(c, base_va + voff + (uint32_t)((int32_t)i1 * 12), 12u);
+            const uint8_t *q2 = ee_ram_ptr(c, base_va + voff + (uint32_t)((int32_t)i2 * 12), 12u);
+            if (!q0 || !q1 || !q2) { __real_fn_0022cc40(c); return; }
+            float v0[3], v1[3], v2[3], hit[3];
+            memcpy(v0, q0, 12u); memcpy(v1, q1, 12u); memcpy(v2, q2, 12u);
+            if (!toa_seg_tri_hit(hit, p1, p2, v0, v1, v2, n)) continue;
+
+            float hx = hit[0] - org[0], hy = hit[1] - org[1], hz = hit[2] - org[2];
+            float d2 = hx * hx + hy * hy + hz * hz;
+            if (best_d2 < 0.0f || d2 < best_d2) {
+                best_d2 = d2;
+                best_ent_va = ent_base + (uint32_t)(ti * 4);
+                best_hit[0] = hit[0]; best_hit[1] = hit[1]; best_hit[2] = hit[2];
+            }
+        }
+    }
+
+    if (best_ent_va != 0u) memcpy(outp, best_hit, 12u);
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)best_ent_va;
+}
+
+extern void __real_fn_0018ceb0(R5900Ctx *c);
+void __wrap_fn_0018ceb0(R5900Ctx *c)
+{
+    uint32_t pool_va = (uint32_t)c->r[4].d[0];
+    uint32_t ptr_va  = (uint32_t)c->r[5].d[0];
+    const uint8_t *pool = ee_ram_ptr(c, pool_va, 28u);
+    if (!pool) { __real_fn_0018ceb0(c); return; }
+
+    uint32_t elem_sz, elem_cnt, bm_sz, head_va, flags;
+    memcpy(&elem_sz,  pool + 0,  4u);
+    memcpy(&elem_cnt, pool + 4,  4u);
+    memcpy(&bm_sz,    pool + 8,  4u);
+    memcpy(&head_va,  pool + 16, 4u);
+    memcpy(&flags,    pool + 24, 4u);
+
+    uint32_t sent_va = pool_va + 16u;
+    if (head_va == sent_va || elem_sz == 0u) {
+        c->r[2].d[0] = 0ull;
+        return;
+    }
+
+    uint32_t span = elem_sz * elem_cnt;
+    uint32_t hdr_sz = bm_sz + 8u;
+    uint32_t node_va = head_va;
+    for (int guard = 0; guard < 1024 && node_va != sent_va; guard++) {
+        uint32_t data_va = node_va + hdr_sz;
+        if (ptr_va >= data_va && ptr_va <= data_va + span) {
+            uint32_t idx = (ptr_va - data_va) / elem_sz;
+            uint32_t byte_off = idx >> 3;
+            uint8_t bit_mask = (uint8_t)(128u >> (idx & 7u));
+            uint8_t *bm = ee_ram_ptr(c, node_va + 8u, bm_sz > byte_off ? bm_sz : byte_off + 1u);
+            if (!bm) { __real_fn_0018ceb0(c); return; }
+            if ((flags & 2u) != 0u) {
+                /* Check if clearing this bit makes the signed byte sum 0 (slab empty -> let real fn unlink & free) */
+                uint8_t saved = bm[byte_off];
+                bm[byte_off] = (uint8_t)(saved & ~bit_mask);
+                int32_t sum = 0;
+                for (uint32_t i = 0; i < bm_sz; i++) sum += (int8_t)bm[i];
+                if (sum == 0) {
+                    bm[byte_off] = saved;
+                    __real_fn_0018ceb0(c);
+                    return;
+                }
+            } else {
+                bm[byte_off] = (uint8_t)(bm[byte_off] & ~bit_mask);
+            }
+            c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)pool_va;
+            return;
+        }
+        const uint8_t *np = ee_ram_ptr(c, node_va, 4u);
+        if (!np) { __real_fn_0018ceb0(c); return; }
+        memcpy(&node_va, np, 4u);
+    }
+    if (node_va == sent_va) { c->r[2].d[0] = 0ull; return; }
+    __real_fn_0018ceb0(c);
+}
+
+extern void __real_fn_001c00d0(R5900Ctx *c);
+void __wrap_fn_001c00d0(R5900Ctx *c)
+{
+    uint32_t gp = (uint32_t)c->r[28].d[0];
+    uint32_t a0 = (uint32_t)c->r[4].d[0];
+    uint32_t a1 = (uint32_t)c->r[5].d[0];
+    uint32_t a2 = (uint32_t)c->r[6].d[0];
+    const uint8_t *tp = ee_ram_ptr(c, gp - 23240u, 4u);
+    if (!tp) { __real_fn_001c00d0(c); return; }
+    uint32_t tbl;
+    memcpy(&tbl, tp, 4u);
+    const uint8_t *ent = ee_ram_ptr(c, a0 + tbl + 8u, 8u);
+    uint8_t *o1 = ee_ram_ptr(c, a1, 4u);
+    uint8_t *o2 = ee_ram_ptr(c, a2, 4u);
+    if (!ent || !o1 || !o2) { __real_fn_001c00d0(c); return; }
+    memcpy(o2, ent + 0, 4u);
+    memcpy(o1, ent + 4, 4u);
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)a0;
+}
+
+/* --------------------------------------------------------------------------
+ * Max Performance Stack (Core 0): Native ARM C Wraps for Top Hotspots
+ *   Flip TOA_MAX_CORE0_WRAPS to 0 to dial back cleanly.
+ *   - fn_002138b0 (~10.6% Core 0): scene-graph linked-list vtable tick loop
+ *   - fn_001d5910 (~7.9% Core 0):  16-slot child-node tick loop
+ * -------------------------------------------------------------------------- */
+#ifndef TOA_MAX_CORE0_WRAPS
+#define TOA_MAX_CORE0_WRAPS 1
+#endif
+
+extern void __real_fn_002138b0(R5900Ctx *c);
+void __wrap_fn_002138b0(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t list_va = (uint32_t)c->r[4].d[0];
+    const uint8_t *lp = ee_ram_ptr(c, list_va, 8u);
+    if (!lp) { __real_fn_002138b0(c); return; }
+
+    uint32_t node_va;
+    memcpy(&node_va, lp + 4, 4u);
+    uint64_t saved_ra = c->r[31].d[0];
+    while (node_va != 0u) {
+        const uint8_t *np = ee_ram_ptr(c, node_va, 16u);
+        if (!np) break;
+        uint32_t obj_va, next_va;
+        memcpy(&obj_va,  np + 0,  4u);
+        memcpy(&next_va, np + 12, 4u);
+        if (obj_va != 1u) {
+            const uint8_t *op = ee_ram_ptr(c, obj_va, 8u);
+            if (op) {
+                uint32_t vtbl_va;
+                memcpy(&vtbl_va, op + 4, 4u);
+                const uint8_t *vp = ee_ram_ptr(c, vtbl_va, 16u);
+                if (vp) {
+                    uint32_t fn_va;
+                    memcpy(&fn_va, vp + 12, 4u);
+                    c->r[4].d[0]  = (uint64_t)(int64_t)(int32_t)obj_va;
+                    c->r[25].d[0] = (uint64_t)(int64_t)(int32_t)fn_va;
+                    c->r[31].d[0] = 0x002138e8ull;
+                    rc_dispatch(c, fn_va);
+                }
+            }
+        }
+        node_va = next_va;
+    }
+    c->r[31].d[0] = saved_ra;
+    c->r[2].d[0]  = 0ull;
+#else
+    __real_fn_002138b0(c);
+#endif
+}
+
+extern void __real_fn_001d5910(R5900Ctx *c);
+extern void fn_001d5a70(R5900Ctx *c);
+extern void fn_001d5c08(R5900Ctx *c);
+extern void fn_001d5c68(R5900Ctx *c);
+extern void fn_001d5990(R5900Ctx *c);
+void __wrap_fn_001d5910(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t obj_va = (uint32_t)c->r[4].d[0];
+    uint64_t saved_ra = c->r[31].d[0];
+
+    c->r[31].d[0] = 0x001d592cull;
+    fn_001d5a70(c);
+    if (c->r[2].d[0] == 0ull) {
+        c->r[31].d[0] = saved_ra;
+        return;
+    }
+
+    const uint8_t *op = ee_ram_ptr(c, obj_va, 68u);
+    if (!op) {
+        c->r[31].d[0] = saved_ra;
+        c->r[4].d[0]  = (uint64_t)(int64_t)(int32_t)obj_va;
+        __real_fn_001d5910(c);
+        return;
+    }
+    uint32_t f64;
+    memcpy(&f64, op + 64, 4u);
+    c->r[4].d[0]  = (uint64_t)(int64_t)(int32_t)f64;
+    c->r[31].d[0] = 0x001d593cull;
+    fn_001d5c08(c);
+    if (c->r[2].d[0] != 0ull) {
+        op = ee_ram_ptr(c, obj_va, 68u);
+        if (op) {
+            memcpy(&f64, op + 64, 4u);
+            c->r[4].d[0]  = (uint64_t)(int64_t)(int32_t)f64;
+            c->r[31].d[0] = 0x001d594cull;
+            fn_001d5c68(c);
+        }
+    }
+
+    for (uint32_t i = 0; i < 16u; i++) {
+        const uint8_t *ep = ee_ram_ptr(c, obj_va + i * 4u, 4u);
+        if (!ep) break;
+        uint32_t child_va;
+        memcpy(&child_va, ep, 4u);
+        if (child_va != 0u) {
+            c->r[4].d[0]  = (uint64_t)(int64_t)(int32_t)obj_va;
+            c->r[5].d[0]  = (uint64_t)(int64_t)(int32_t)child_va;
+            c->r[31].d[0] = 0x001d596cull;
+            fn_001d5990(c);
+        }
+    }
+    c->r[31].d[0] = saved_ra;
+#else
+    __real_fn_001d5910(c);
+#endif
+}
+
+/* fn_001fedc8 (~6.7-7.2% sampler in 60 FPS scenes): 40-slot loop over 0x0052CB58
+ * calling fn_001fedc0, which is an empty retail-left-in return stub. Exact no-op. */
+extern void __real_fn_001fedc8(R5900Ctx *c);
+void __wrap_fn_001fedc8(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    (void)c;
+#else
+    __real_fn_001fedc8(c);
+#endif
+}
+
+/* --------------------------------------------------------------------------
+ * Wave 4 Core 0 Turbo Wraps (TOA_MAX_CORE0_WRAPS):
+ *   - fn_0022caa0 (3.1-6.8% Core 0 in 3D): convex-hull point-vs-planes test
+ *   - fn_00332720 (60.6% sampler in 2D menus / up to 7.2% in 3D): TEX0_1 bind
+ * -------------------------------------------------------------------------- */
+extern void __real_fn_0022caa0(R5900Ctx *c);
+void __wrap_fn_0022caa0(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t obj_va = (uint32_t)c->r[4].d[0];
+    uint32_t out_va = (uint32_t)c->r[5].d[0];
+    uint32_t pt_va  = (uint32_t)c->r[6].d[0];
+
+    const uint8_t *obj = ee_ram_ptr(c, obj_va, 16u);
+    const uint8_t *ptp = ee_ram_ptr(c, pt_va, 12u);
+    if (!obj || !ptp) { __real_fn_0022caa0(c); return; }
+
+    uint32_t base_va, arr_va;
+    int32_t cnt_s;
+    memcpy(&base_va, obj + 0,  4u);
+    memcpy(&arr_va,  obj + 4,  4u);
+    memcpy(&cnt_s,   obj + 12, 4u);
+    if (cnt_s < 0) { __real_fn_0022caa0(c); return; }
+    uint32_t cnt = (uint32_t)cnt_s;
+    if (cnt == 0u) { c->r[2].d[0] = 0ull; return; }
+
+    float px, py, pz;
+    memcpy(&px, ptp + 0, 4u);
+    memcpy(&py, ptp + 4, 4u);
+    memcpy(&pz, ptp + 8, 4u);
+
+    for (uint32_t i = 0u; i < cnt; i++) {
+        const uint8_t *ent = ee_ram_ptr(c, arr_va + i * 24u, 24u);
+        if (!ent) { __real_fn_0022caa0(c); return; }
+        if ((int8_t)ent[0] != 2) continue;
+
+        int16_t nfaces_s;
+        uint32_t v_off, n_off, f_off;
+        memcpy(&nfaces_s, ent + 6,  2u);
+        memcpy(&v_off,    ent + 8,  4u);
+        memcpy(&n_off,    ent + 12, 4u);
+        memcpy(&f_off,    ent + 16, 4u);
+        if (nfaces_s < 0) { __real_fn_0022caa0(c); return; }
+
+        uint32_t nfaces = (uint32_t)nfaces_s;
+        uint32_t verts_va = base_va + v_off;
+        uint32_t norms_va = base_va + n_off;
+        uint32_t faces_va = base_va + f_off;
+        /* fn_002929c0(faces_va) is a verified empty return stub */
+
+        uint32_t j = 0u;
+        for (; j < nfaces; j++) {
+            const uint8_t *fp = ee_ram_ptr(c, faces_va + j * 12u, 8u);
+            if (!fp) { __real_fn_0022caa0(c); return; }
+            int16_t v_idx, n_idx;
+            memcpy(&v_idx, fp + 0, 2u);
+            memcpy(&n_idx, fp + 6, 2u);
+            const uint8_t *vp = ee_ram_ptr(c, verts_va + (uint32_t)((int32_t)v_idx * 12), 12u);
+            const uint8_t *np = ee_ram_ptr(c, norms_va + (uint32_t)((int32_t)n_idx * 12), 12u);
+            if (!vp || !np) { __real_fn_0022caa0(c); return; }
+
+            float vx, vy, vz, nx, ny, nz;
+            memcpy(&vx, vp + 0, 4u); memcpy(&vy, vp + 4, 4u); memcpy(&vz, vp + 8, 4u);
+            memcpy(&nx, np + 0, 4u); memcpy(&ny, np + 4, 4u); memcpy(&nz, np + 8, 4u);
+            float dot = (vy - py) * ny + (vx - px) * nx + (vz - pz) * nz;
+            if (dot <= 0.0f) break;
+        }
+        if (j == nfaces) {
+            if (out_va != 0u) {
+                uint8_t *outp = ee_ram_ptr(c, out_va, 4u);
+                if (!outp) { __real_fn_0022caa0(c); return; }
+                memcpy(outp, ent + 20, 4u);
+            }
+            c->r[2].d[0] = 1ull;
+            return;
+        }
+    }
+    c->r[2].d[0] = 0ull;
+#else
+    __real_fn_0022caa0(c);
+#endif
+}
+
+extern void __real_fn_00332720(R5900Ctx *c);
+extern void fn_001a5028(R5900Ctx *c);
+void __wrap_fn_00332720(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t tex_va  = (uint32_t)c->r[4].d[0];
+    uint32_t clut_va = (uint32_t)c->r[5].d[0];
+    uint32_t csa_raw = (uint32_t)c->r[6].d[0];
+    uint32_t gp      = (uint32_t)c->r[28].d[0];
+
+    const uint8_t *tbl_p  = ee_ram_ptr(c, gp - 23240u, 4u);
+    const uint8_t *clut_p = ee_ram_ptr(c, clut_va, 4u);
+    const uint8_t *tex_p  = ee_ram_ptr(c, tex_va, 4u);
+    uint8_t       *gif_pp = ee_ram_ptr(c, gp - 23392u, 4u);
+    if (!tbl_p || !clut_p || !tex_p || !gif_pp) { __real_fn_00332720(c); return; }
+
+    uint32_t tbl, clut_idx, tex_idx;
+    memcpy(&tbl,      tbl_p,  4u);
+    memcpy(&clut_idx, clut_p, 4u);
+    memcpy(&tex_idx,  tex_p,  4u);
+
+    const uint8_t *clut_ent = ee_ram_ptr(c, clut_idx + tbl + 8u, 8u);
+    const uint8_t *tex_ent  = ee_ram_ptr(c, tex_idx  + tbl + 8u, 8u);
+    if (!clut_ent || !tex_ent) { __real_fn_00332720(c); return; }
+
+    uint32_t clut_lo, tex_lo, tex_hi;
+    memcpy(&clut_lo, clut_ent + 0, 4u);
+    memcpy(&tex_lo,  tex_ent  + 0, 4u);
+    memcpy(&tex_hi,  tex_ent  + 4, 4u);
+
+    uint32_t clut_tbp = clut_lo & 0x3fffu;
+    uint32_t hi = (tex_hi & 0xe0ffffffu) | ((csa_raw >> 4) << 24);
+    hi = (hi & 0xfff8001fu) | (clut_tbp << 5);
+    uint64_t tex0 = ((uint64_t)hi << 32) | (uint64_t)tex_lo;
+
+    uint64_t saved_ra = c->r[31].d[0];
+    c->r[4].d[0]  = (uint64_t)(int64_t)(int32_t)0x80000000u;
+    c->r[5].d[0]  = 2ull;
+    c->r[31].d[0] = 0x003327b4ull;
+    fn_001a5028(c);
+    c->r[31].d[0] = saved_ra;
+
+    if (c->r[2].d[0] != 0ull) {
+        uint32_t gif_va;
+        memcpy(&gif_va, gif_pp, 4u);
+        uint64_t qw0_lo = 0x1000000000008001ull;
+        uint64_t qw0_hi = 0x000000000000000eull;
+        uint64_t qw1_lo = tex0;
+        uint64_t qw1_hi = 0x0000000000000006ull;
+        uint8_t *dst = ((gif_va & 0xCE000000u) == 0u)
+                           ? ee_ram_ptr(c, gif_va & 0x01FFFFFFu, 32u)
+                           : NULL;
+        if (dst) {
+            memcpy(dst + 0,  &qw0_lo, 8u);
+            memcpy(dst + 8,  &qw0_hi, 8u);
+            memcpy(dst + 16, &qw1_lo, 8u);
+            memcpy(dst + 24, &qw1_hi, 8u);
+        } else {
+            R5900Reg128 q0, q1;
+            q0.d[0] = qw0_lo; q0.d[1] = qw0_hi;
+            q1.d[0] = qw1_lo; q1.d[1] = qw1_hi;
+            rt_sq(c, gif_va,      &q0);
+            rt_sq(c, gif_va + 16u, &q1);
+        }
+        gif_va += 32u;
+        memcpy(gif_pp, &gif_va, 4u);
+    }
+#else
+    __real_fn_00332720(c);
+#endif
+}
+
+/* Wave 5: Native ARM recursive octree sphere-vs-AABB traversal (fn_0022e090,
+ * 0x0022e1cc + 0x0022e1d8 ~7-8% Core 0). Hoists query radius once at root. */
+static void toa_octree_walk(R5900Ctx *c, uint8_t *oct, uint32_t base_va,
+                            uint32_t node_va, float p1x, float p1y, float p1z,
+                            float r_query)
+{
+    const uint8_t *node = ee_ram_ptr(c, node_va, 64u);
+    if (!node) return;
+
+    float minx, miny, minz, maxx, maxy, maxz;
+    memcpy(&minx, node + 40, 4u); memcpy(&miny, node + 44, 4u); memcpy(&minz, node + 48, 4u);
+    memcpy(&maxx, node + 52, 4u); memcpy(&maxy, node + 56, 4u); memcpy(&maxz, node + 60, 4u);
+
+    float hx = (maxx - minx) * 0.5f;
+    float hy = (maxy - miny) * 0.5f;
+    float hz = (maxz - minz) * 0.5f;
+    float r_node = sqrtf(hx * hx + hy * hy + hz * hz);
+
+    float cx = minx + hx;
+    float cy = miny + hy;
+    float cz = minz + hz;
+    float dx = p1x - cx;
+    float dy = p1y - cy;
+    float dz = p1z - cz;
+    float r_sum = r_node + r_query;
+    if (dx * dx + dy * dy + dz * dz > r_sum * r_sum) return;
+
+    int16_t ntri;
+    memcpy(&ntri, node + 0, 2u);
+    if (ntri != 0) {
+        int8_t idx = (int8_t)oct[20];
+        if (idx >= 0) {
+            memcpy(oct + 24 + (uint32_t)idx * 4u, &node_va, 4u);
+            oct[20] = (uint8_t)(idx + 1);
+            uint32_t tot;
+            memcpy(&tot, oct + 16, 4u);
+            tot += (uint32_t)(int32_t)ntri;
+            memcpy(oct + 16, &tot, 4u);
+        }
+        return;
+    }
+
+    uint32_t ch[8];
+    memcpy(ch, node + 8, 32u);
+    for (int k = 0; k < 8; k++) {
+        if (ch[k] != 0u) {
+            toa_octree_walk(c, oct, base_va, base_va + ch[k], p1x, p1y, p1z, r_query);
+        }
+    }
+}
+
+extern void __real_fn_0022e090(R5900Ctx *c);
+void __wrap_fn_0022e090(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t oct_va  = (uint32_t)c->r[4].d[0];
+    uint32_t node_va = (uint32_t)c->r[5].d[0];
+    uint32_t p1_va   = (uint32_t)c->r[6].d[0];
+    uint32_t p2_va   = (uint32_t)c->r[7].d[0];
+
+    uint8_t *oct = ee_ram_ptr(c, oct_va, 1100u);
+    const uint8_t *p1p = ee_ram_ptr(c, p1_va, 12u);
+    const uint8_t *p2p = ee_ram_ptr(c, p2_va, 12u);
+    if (!oct || !p1p || !p2p) { __real_fn_0022e090(c); return; }
+
+    uint32_t enabled, base_va;
+    memcpy(&base_va, oct + 0,  4u);
+    memcpy(&enabled, oct + 12, 4u);
+    if (enabled == 0u) return;
+
+    float p1[3], p2[3], r0, r1;
+    memcpy(p1,  p1p,        12u);
+    memcpy(p2,  p2p,        12u);
+    memcpy(&r0, oct + 1092, 4u);
+    memcpy(&r1, oct + 1096, 4u);
+
+    float qx = p2[0] - p1[0];
+    float qy = p2[1] - p1[1];
+    float qz = p2[2] - p1[2];
+    float r_pad = (r1 > r0) ? r1 : r0;
+    float r_query = sqrtf(qx * qx + qy * qy + qz * qz) + r_pad;
+
+    toa_octree_walk(c, oct, base_va, node_va, p1[0], p1[1], p1[2], r_query);
+#else
+    __real_fn_0022e090(c);
+#endif
+}
+
+/* =========================================================================
+ * Wave 6: Native ARM wraps for top Core 0 hotspots from Wave 5 sampler:
+ *   - fn_001a5028: RenderWare DMA/GIF packet allocator fast path
+ *   - fn_001a4648: RenderWare DMA chain tag appender fast path (001a43a0 4.2%)
+ *   - fn_0018f768: vec3_normalize (called by fn_002930c0 & fn_0013b908)
+ *   - fn_002930c0: tri_normal (called by fn_0022d2e0 10.6%)
+ *   - fn_0032c760: GS FBA_1/2 state setter (called per-mesh in fn_00209a70)
+ *   - fn_0032c6c0: GS FRAME_1/2 state setter (called per-mesh in fn_00209a70)
+ *   - fn_00231c80: bitset test (called in fn_00209a70)
+ *   - fn_001334c8: linear table lookup (called in fn_00209a70)
+ * ========================================================================= */
+
+static inline void toa_emit_qw(R5900Ctx *c, uint32_t va, uint64_t lo, uint64_t hi)
+{
+    uint8_t *dst = ((va & 0xCE000000u) == 0u)
+                       ? ee_ram_ptr(c, va & 0x01FFFFFFu, 16u)
+                       : NULL;
+    if (dst) {
+        memcpy(dst + 0, &lo, 8u);
+        memcpy(dst + 8, &hi, 8u);
+    } else {
+        R5900Reg128 q;
+        q.d[0] = lo;
+        q.d[1] = hi;
+        rt_sq(c, va, &q);
+    }
+}
+
+extern void __real_fn_001a5028(R5900Ctx *c);
+void __wrap_fn_001a5028(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t a0 = (uint32_t)c->r[4].d[0];
+    uint32_t a1 = (uint32_t)c->r[5].d[0];
+    uint32_t gp = (uint32_t)c->r[28].d[0];
+    uint32_t base_va = gp - 23392u;
+    uint8_t *b = ((base_va & 0xCE000000u) == 0u)
+                     ? ee_ram_ptr(c, base_va & 0x01FFFFFFu, 112u)
+                     : NULL;
+    if (b) {
+        uint32_t cur_mode, gif_ptr, spr_base, ram_cur, ram_end;
+        memcpy(&cur_mode, b + 108, 4u); /* gp - 23284 */
+        if (cur_mode != 0u &&
+            (cur_mode & 0x7FFFFFFFu) == 4353u &&
+            (cur_mode & 0x80000000u) == a0) {
+            memcpy(&gif_ptr,  b + 0,  4u); /* gp - 23392 */
+            memcpy(&spr_base, b + 28, 4u); /* gp - 23364 */
+            memcpy(&ram_cur,  b + 32, 4u); /* gp - 23360 */
+            memcpy(&ram_end,  b + 80, 4u); /* gp - 23312 */
+            uint32_t req_bytes = (a1 + 4u) << 4;
+            uint32_t spr_used  = gif_ptr - spr_base;
+            uint32_t new_ram   = ram_cur + spr_used + req_bytes;
+            if (new_ram < ram_end && (spr_used + req_bytes) < 8193u) {
+                memcpy(b + 84, &new_ram, 4u); /* gp - 23308 */
+                c->r[2].d[0] = 1ull;
+                return;
+            }
+        }
+    }
+    __real_fn_001a5028(c);
+#else
+    __real_fn_001a5028(c);
+#endif
+}
+
+extern void __real_fn_001a4648(R5900Ctx *c);
+void __wrap_fn_001a4648(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t a0 = (uint32_t)c->r[4].d[0];
+    uint32_t a1 = (uint32_t)c->r[5].d[0];
+    uint32_t gp = (uint32_t)c->r[28].d[0];
+    uint32_t base_va = gp - 23392u;
+    uint8_t *b = ((base_va & 0xCE000000u) == 0u)
+                     ? ee_ram_ptr(c, base_va & 0x01FFFFFFu, 96u)
+                     : NULL;
+    if (b) {
+        uint32_t g0, g1, pend, p, end;
+        memcpy(&g0,   b + 0,  4u); /* gp - 23392 */
+        memcpy(&g1,   b + 4,  4u); /* gp - 23388 */
+        memcpy(&pend, b + 44, 4u); /* gp - 23348 */
+        if ((g0 | g1) == 0u && pend == 0u) {
+            memcpy(&end, b + 88, 4u); /* gp - 23304 */
+            memcpy(&p,   b + 92, 4u); /* gp - 23300 */
+            if (p < end && (p & 0xCE000000u) == 0u) {
+                uint8_t *dst = ee_ram_ptr(c, p & 0x01FFFFFFu, 8u);
+                if (dst) {
+                    memcpy(dst + 0, &a1, 4u);
+                    memcpy(dst + 4, &a0, 4u);
+                    p += 8u;
+                    memcpy(b + 92, &p, 4u);
+                    return;
+                }
+            }
+        }
+    }
+    __real_fn_001a4648(c);
+#else
+    __real_fn_001a4648(c);
+#endif
+}
+
+extern void __real_fn_0018f768(R5900Ctx *c);
+void __wrap_fn_0018f768(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t dst_va = (uint32_t)c->r[4].d[0];
+    uint32_t src_va = (uint32_t)c->r[5].d[0];
+    if (((dst_va | src_va) & 0xCE000000u) == 0u) {
+        uint8_t *dp = ee_ram_ptr(c, dst_va & 0x01FFFFFFu, 12u);
+        uint8_t *sp = ee_ram_ptr(c, src_va & 0x01FFFFFFu, 12u);
+        if (dp && sp) {
+            float v[3];
+            memcpy(v, sp, 12u);
+            float len = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (len > 0.0f) {
+                float inv = 1.0f / len;
+                float out[3] = { v[0] * inv, v[1] * inv, v[2] * inv };
+                memcpy(dp, out, 12u);
+                memcpy(&c->fpr[0].u, &len, 4u);
+                return;
+            }
+        }
+    }
+    __real_fn_0018f768(c);
+#else
+    __real_fn_0018f768(c);
+#endif
+}
+
+extern void __real_fn_002930c0(R5900Ctx *c);
+void __wrap_fn_002930c0(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t va0 = (uint32_t)c->r[4].d[0];
+    uint32_t va1 = (uint32_t)c->r[5].d[0];
+    uint32_t va2 = (uint32_t)c->r[6].d[0];
+    uint32_t va3 = (uint32_t)c->r[7].d[0];
+    if (((va0 | va1 | va2 | va3) & 0xCE000000u) == 0u) {
+        uint8_t *p_out = ee_ram_ptr(c, va0 & 0x01FFFFFFu, 12u);
+        uint8_t *p_v0  = ee_ram_ptr(c, va1 & 0x01FFFFFFu, 12u);
+        uint8_t *p_v1  = ee_ram_ptr(c, va2 & 0x01FFFFFFu, 12u);
+        uint8_t *p_v2  = ee_ram_ptr(c, va3 & 0x01FFFFFFu, 12u);
+        if (p_out && p_v0 && p_v1 && p_v2) {
+            float v0[3], v1[3], v2[3];
+            memcpy(v0, p_v0, 12u);
+            memcpy(v1, p_v1, 12u);
+            memcpy(v2, p_v2, 12u);
+            float d1x = v1[0] - v0[0], d1y = v1[1] - v0[1], d1z = v1[2] - v0[2];
+            float d2x = v2[0] - v1[0], d2y = v2[1] - v1[1], d2z = v2[2] - v1[2];
+            float nx = d1y * d2z - d1z * d2y;
+            float ny = d1z * d2x - d1x * d2z;
+            float nz = d1x * d2y - d1y * d2x;
+            float len = sqrtf(nx * nx + ny * ny + nz * nz);
+            if (len > 0.0f) {
+                float inv = 1.0f / len;
+                float out[3] = { nx * inv, ny * inv, nz * inv };
+                memcpy(p_out, out, 12u);
+                memcpy(&c->fpr[0].u, &len, 4u);
+                return;
+            }
+        }
+    }
+    __real_fn_002930c0(c);
+#else
+    __real_fn_002930c0(c);
+#endif
+}
+
+extern void __real_fn_0032c760(R5900Ctx *c);
+void __wrap_fn_0032c760(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t val = (uint32_t)c->r[4].d[0];
+    uint32_t gp  = (uint32_t)c->r[28].d[0];
+    uint32_t c_va = gp - 21668u;
+    uint32_t g_va = gp - 23392u;
+    uint8_t *cp = ((c_va & 0xCE000000u) == 0u) ? ee_ram_ptr(c, c_va & 0x01FFFFFFu, 4u) : NULL;
+    uint8_t *gp_p = ((g_va & 0xCE000000u) == 0u) ? ee_ram_ptr(c, g_va & 0x01FFFFFFu, 4u) : NULL;
+    if (!cp || !gp_p) { __real_fn_0032c760(c); return; }
+    uint32_t cached;
+    memcpy(&cached, cp, 4u);
+    if (val == cached) return;
+    memcpy(cp, &val, 4u);
+    c->r[4].d[0] = (uint64_t)(int64_t)(int32_t)0x80000000u;
+    c->r[5].d[0] = 3ull;
+    __wrap_fn_001a5028(c);
+    uint32_t gif_va;
+    memcpy(&gif_va, gp_p, 4u);
+    toa_emit_qw(c, gif_va +  0u, 0x1000000000008002ull, 14ull);
+    toa_emit_qw(c, gif_va + 16u, (uint64_t)val,         74ull);
+    toa_emit_qw(c, gif_va + 32u, (uint64_t)val,         75ull);
+    gif_va += 48u;
+    memcpy(gp_p, &gif_va, 4u);
+#else
+    __real_fn_0032c760(c);
+#endif
+}
+
+extern void __real_fn_0032c6c0(R5900Ctx *c);
+void __wrap_fn_0032c6c0(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t val = (uint32_t)c->r[4].d[0];
+    uint32_t gp  = (uint32_t)c->r[28].d[0];
+    uint32_t c_va = gp - 21664u;
+    uint32_t g_va = gp - 23392u;
+    uint32_t b_va = gp - 28552u;
+    uint8_t *cp   = ((c_va & 0xCE000000u) == 0u) ? ee_ram_ptr(c, c_va & 0x01FFFFFFu, 4u) : NULL;
+    uint8_t *gp_p = ((g_va & 0xCE000000u) == 0u) ? ee_ram_ptr(c, g_va & 0x01FFFFFFu, 4u) : NULL;
+    uint8_t *bp   = ((b_va & 0xCE000000u) == 0u) ? ee_ram_ptr(c, b_va & 0x01FFFFFFu, 8u) : NULL;
+    if (!cp || !gp_p || !bp) { __real_fn_0032c6c0(c); return; }
+    uint32_t cached;
+    memcpy(&cached, cp, 4u);
+    if (val == cached) return;
+    memcpy(cp, &val, 4u);
+    c->r[4].d[0] = (uint64_t)(int64_t)(int32_t)0x80000000u;
+    c->r[5].d[0] = 3ull;
+    __wrap_fn_001a5028(c);
+    uint64_t base64;
+    memcpy(&base64, bp, 8u);
+    uint64_t regval = ((uint64_t)val << 32) | base64;
+    uint32_t gif_va;
+    memcpy(&gif_va, gp_p, 4u);
+    toa_emit_qw(c, gif_va +  0u, 0x1000000000008002ull, 14ull);
+    toa_emit_qw(c, gif_va + 16u, regval,                76ull);
+    toa_emit_qw(c, gif_va + 32u, regval,                77ull);
+    gif_va += 48u;
+    memcpy(gp_p, &gif_va, 4u);
+#else
+    __real_fn_0032c6c0(c);
+#endif
+}
+
+extern void __real_fn_00231c80(R5900Ctx *c);
+void __wrap_fn_00231c80(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t va  = (uint32_t)c->r[4].d[0];
+    int32_t  idx = (int32_t)c->r[5].d[0];
+    if (idx >= 0 && (va & 0xCE000000u) == 0u) {
+        uint32_t bva = va + (uint32_t)(idx >> 3);
+        uint8_t *p = ee_ram_ptr(c, bva & 0x01FFFFFFu, 1u);
+        if (p) {
+            c->r[2].d[0] = ((*p & (uint8_t)(1u << (idx & 7))) != 0u) ? 1ull : 0ull;
+            return;
+        }
+    }
+    __real_fn_00231c80(c);
+#else
+    __real_fn_00231c80(c);
+#endif
+}
+
+extern void __real_fn_001334c8(R5900Ctx *c);
+void __wrap_fn_001334c8(R5900Ctx *c)
+{
+#if TOA_MAX_CORE0_WRAPS
+    uint32_t tbl_va = (uint32_t)c->r[4].d[0];
+    int32_t  key    = (int32_t)c->r[5].d[0];
+    uint8_t *tbl = ((tbl_va & 0xCE000000u) == 0u)
+                       ? ee_ram_ptr(c, tbl_va & 0x01FFFFFFu, 32u)
+                       : NULL;
+    if (tbl) {
+        int32_t cnt;
+        memcpy(&cnt, tbl + 16, 4u);
+        if (cnt <= 0) {
+            c->r[2].d[0] = (uint64_t)(int64_t)-1;
+            return;
+        }
+        uint32_t keys_va, vals_va;
+        memcpy(&keys_va, tbl + 24, 4u);
+        memcpy(&vals_va, tbl + 28, 4u);
+        if (((keys_va | vals_va) & 0xCE000000u) == 0u) {
+            uint32_t bytes = (uint32_t)cnt * 4u;
+            uint8_t *kp = ee_ram_ptr(c, keys_va & 0x01FFFFFFu, bytes);
+            uint8_t *vp = ee_ram_ptr(c, vals_va & 0x01FFFFFFu, bytes);
+            if (kp && vp) {
+                for (int32_t i = 0; i < cnt; i++) {
+                    int32_t k;
+                    memcpy(&k, kp + (uint32_t)i * 4u, 4u);
+                    if (k == key) {
+                        int32_t v;
+                        memcpy(&v, vp + (uint32_t)i * 4u, 4u);
+                        c->r[2].d[0] = (uint64_t)(int64_t)v;
+                        return;
+                    }
+                }
+                c->r[2].d[0] = (uint64_t)(int64_t)-1;
+                return;
+            }
+        }
+    }
+    __real_fn_001334c8(c);
+#else
+    __real_fn_001334c8(c);
+#endif
+}
