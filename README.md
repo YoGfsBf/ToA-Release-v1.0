@@ -91,3 +91,10 @@ If you run into a visual glitch, audio issue, softlock, or crash during testing,
 
 - `hle/` — Custom PS Vita HLE runtime (GXM 3D/2D graphics, audio mixer, pad/touch input, memory card, FMV player, and Trackers overlay).
 - `scripts/convert_fmvs.sh` — Extracts `.SFD` videos from user-supplied `TO7MOV.CVM` and transcodes them to Vita-compatible `.mp4`.
+
+---
+
+## Credits
+
+- Port & testing by **YoGfsBf**, developed in collaboration with **Google Gemini**.
+- Built with [VitaSDK](https://vitasdk.org/).
