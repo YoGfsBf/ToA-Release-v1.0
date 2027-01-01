@@ -8,9 +8,24 @@
 #include <string.h>
 #include "hle.h"
 #include "hle_prof.h"                          /* build 22: PZ_SCOPE zones */
+#include "toa_lang.h"
+
+#ifndef TOA_PATCHED_ISO_SYNC
+#define TOA_PATCHED_ISO_SYNC 1
+#endif
+#ifndef TOA_MULTI_LANG_DISC
+#define TOA_MULTI_LANG_DISC 1
+#endif
+/* Issue #1 (zero-config startup): synthesize files[] from toa.iso or extracted
+ * SLUS-21386 files in ux0:data/toa/ when discmap.txt is absent. Flip to 0 to
+ * require an explicit discmap.txt. */
+#ifndef TOA_AUTO_DISCMAP
+#define TOA_AUTO_DISCMAP 1
+#endif
 
 typedef struct { uint32_t lsn, size; char iso[96], rel[96]; int h; uint8_t in_iso; uint32_t reads; uint64_t bytes; } DiscFile;
 static int iso_h = -1;
+static int s_iso_meta_from_iso = 0;
 static DiscFile *files;
 static int nfiles;
 /* the disc lock (psp/hle_psp.c; a no-op until an asynchronous reader thread of the pack exists, absent on
@@ -157,9 +172,43 @@ void hle_disc_add_override(const char *iso, const char *path)
     }
 }
 
+static int try_open_lang_override(DiscFile *f, int quiet)
+{
+#if TOA_MULTI_LANG_DISC
+    char path[512];
+    const char *lc = toa_lang_code();
+    if (lc && lc[0]) {
+        snprintf(path, sizeof path, "ux0:data/toa/lang/%s/%s", lc, f->rel);
+        int h = hle_plat_open(path);
+        if (h >= 0) {
+            int64_t sz = hle_plat_size(h);
+            if (sz > 0) f->size = (uint32_t)sz;
+            f->h = h;
+            f->in_iso = 0;
+            if (!quiet) LOG("disc: %s lang(%s) override -> %s (%u B)\n", f->iso, lc, path, f->size);
+            return h;
+        }
+    }
+    snprintf(path, sizeof path, "ux0:data/toa/patch/%s", f->rel);
+    int h = hle_plat_open(path);
+    if (h >= 0) {
+        int64_t sz = hle_plat_size(h);
+        if (sz > 0) f->size = (uint32_t)sz;
+        f->h = h;
+        f->in_iso = 0;
+        if (!quiet) LOG("disc: %s patch override -> %s (%u B)\n", f->iso, path, f->size);
+        return h;
+    }
+#else
+    (void)f; (void)quiet;
+#endif
+    return -1;
+}
+
 static int open_entry(DiscFile *f)
 {
     if (f->h >= 0) return f->h;
+    if (try_open_lang_override(f, 0) >= 0) return f->h;
     char path[512];
     snprintf(path, sizeof path, "%s/%s", hle_disc_dir, f->rel);
     for (int i = 0; i < noverrides; i++)
@@ -168,6 +217,11 @@ static int open_entry(DiscFile *f)
             LOG("disc: %s served from %s\n", f->iso, path);
         }
     f->h = hle_plat_open(path);
+    if (f->h >= 0) {
+        int64_t sz = hle_plat_size(f->h);
+        if (sz > 0 && (uint32_t)sz != f->size) f->size = (uint32_t)sz;
+        return f->h;
+    }
     if (f->h < 0 && iso_h >= 0) { f->h = iso_h; f->in_iso = 1; return f->h; }
     if (f->h < 0) LOG("disc: cannot open %s\n", path);
     return f->h;
@@ -217,23 +271,184 @@ int hle_disc_init(const char *dir, const char *mapfile, const char *metafile)
         meta_h = -1;
         LOG("disc: no %s - file-system sectors will read as zeros\n", metafile);
     }
-    char *text = slurp(mapfile, NULL);
-    if (!text) { LOG("disc: cannot read the disc map %s\n", mapfile); return 0; }
     int cap = 512;
     files = calloc(cap, sizeof *files);
-    for (char *line = text; line && *line;) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        DiscFile f;
-        memset(&f, 0, sizeof f);
-        f.h = -1;
-        if (sscanf(line, "%u %u %95s %95s", &f.lsn, &f.size, f.iso, f.rel) == 4) {
-            if (nfiles == cap) files = realloc(files, (cap *= 2) * sizeof *files);
-            files[nfiles++] = f;
+    char *text = slurp(mapfile, NULL);
+    if (text) {
+        for (char *line = text; line && *line;) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = 0;
+            DiscFile f;
+            memset(&f, 0, sizeof f);
+            f.h = -1;
+            if (sscanf(line, "%u %u %95s %95s", &f.lsn, &f.size, f.iso, f.rel) == 4) {
+                if (nfiles == cap) files = realloc(files, (cap *= 2) * sizeof *files);
+                files[nfiles++] = f;
+            }
+            line = nl ? nl + 1 : NULL;
         }
-        line = nl ? nl + 1 : NULL;
+        free(text);
     }
-    free(text);
+#if TOA_AUTO_DISCMAP
+    else {
+        LOG("disc: no %s - synthesizing disc map automatically\n", mapfile);
+        if (iso_h >= 0) {
+            uint8_t pvd[2048];
+            if (hle_plat_pread(iso_h, 16ULL * 2048ULL, pvd, 2048) == 2048 &&
+                pvd[0] == 1 && memcmp(pvd + 1, "CD001", 5) == 0) {
+                uint32_t root_lsn = (uint32_t)pvd[158] | ((uint32_t)pvd[159] << 8) |
+                                    ((uint32_t)pvd[160] << 16) | ((uint32_t)pvd[161] << 24);
+                uint32_t root_sz  = (uint32_t)pvd[166] | ((uint32_t)pvd[167] << 8) |
+                                    ((uint32_t)pvd[168] << 16) | ((uint32_t)pvd[169] << 24);
+                if (root_sz > 0 && root_sz <= 65536u) {
+                    uint8_t *dirbuf = (uint8_t *)malloc(root_sz);
+                    if (dirbuf && hle_plat_pread(iso_h, (uint64_t)root_lsn * 2048ULL, dirbuf, root_sz) == (int64_t)root_sz) {
+                        uint32_t min_lsn = 0xFFFFFFFFu;
+                        for (uint32_t off = 0; off < root_sz;) {
+                            uint8_t rlen = dirbuf[off];
+                            if (rlen == 0) { off = (off + 2048u) & ~2047u; continue; }
+                            if (off + rlen > root_sz) break;
+                            uint8_t flags = dirbuf[off + 25], nlen = dirbuf[off + 32];
+                            if (!(flags & 2u) && nlen > 0 && off + 33u + nlen <= root_sz) {
+                                DiscFile f;
+                                memset(&f, 0, sizeof f);
+                                f.h = -1;
+                                size_t k = 0;
+                                for (uint8_t j = 0; j < nlen && k + 1 < sizeof f.iso; j++) {
+                                    char ch = (char)dirbuf[off + 33u + j];
+                                    if (ch == ';') break;
+                                    f.iso[k++] = (char)toupper((unsigned char)ch);
+                                }
+                                if (k > 0 && f.iso[k - 1] == '.') k--;
+                                f.iso[k] = 0;
+                                snprintf(f.rel, sizeof f.rel, "%s", f.iso);
+                                f.lsn  = (uint32_t)dirbuf[off + 2]  | ((uint32_t)dirbuf[off + 3] << 8) |
+                                         ((uint32_t)dirbuf[off + 4] << 16) | ((uint32_t)dirbuf[off + 5] << 24);
+                                f.size = (uint32_t)dirbuf[off + 10] | ((uint32_t)dirbuf[off + 11] << 8) |
+                                         ((uint32_t)dirbuf[off + 12] << 16) | ((uint32_t)dirbuf[off + 13] << 24);
+                                if (f.lsn > 0 && f.lsn < min_lsn) min_lsn = f.lsn;
+                                if (nfiles == cap) files = realloc(files, (cap *= 2) * sizeof *files);
+                                files[nfiles++] = f;
+                            }
+                            off += rlen;
+                        }
+                        if (nfiles > 0) {
+                            s_iso_meta_from_iso = 1;
+                            if (meta_h < 0 && min_lsn != 0xFFFFFFFFu) meta_sectors = min_lsn;
+                            LOG("disc: auto-mapped %d files from toa.iso ISO9660 root\n", nfiles);
+                        }
+                    }
+                    free(dirbuf);
+                }
+            }
+        }
+        if (nfiles == 0) {
+            static const char *const k_toa_files[] = {
+                "TO7BGM.CVM", "TO7BTL.CVM", "TO7EV.CVM", "TO7FIELD.CVM", "TO7MAP.CVM",
+                "TO7MOV.CVM", "TO7NPC.CVM", "TO7ROOT.CVM", "TO7SE.CVM", "SLUS_213.86",
+                "SYSTEM.CNF", "IOPRP300.IMG", "IRXARC.BIN", "CEI.IRX", "PFM.IRX", "SDM.IRX"
+            };
+            uint32_t next_lsn = 282u;
+            int cvm_count = 0;
+            for (unsigned i = 0; i < sizeof k_toa_files / sizeof k_toa_files[0]; i++) {
+                DiscFile f;
+                memset(&f, 0, sizeof f);
+                f.h = -1;
+                snprintf(f.iso, sizeof f.iso, "%s", k_toa_files[i]);
+                snprintf(f.rel, sizeof f.rel, "%s", k_toa_files[i]);
+                int h = try_open_lang_override(&f, 1);
+                if (h < 0) {
+                    char path[512];
+                    snprintf(path, sizeof path, "%s/%s", dir, f.rel);
+                    h = hle_plat_open(path);
+                    if (h >= 0) {
+                        int64_t sz = hle_plat_size(h);
+                        if (sz > 0) f.size = (uint32_t)sz;
+                    }
+                }
+                f.h = -1;
+                if (h >= 0 && f.size > 0) {
+                    f.lsn = next_lsn;
+                    next_lsn += (f.size + 2047u) / 2048u;
+                    if (strstr(f.iso, ".CVM")) cvm_count++;
+                    if (nfiles == cap) files = realloc(files, (cap *= 2) * sizeof *files);
+                    files[nfiles++] = f;
+                }
+            }
+            if (cvm_count == 0) {
+                LOG("disc: auto-map found no TO7*.CVM files in %s\n", dir);
+                nfiles = 0;
+                return 0;
+            }
+            LOG("disc: auto-mapped %d extracted files (%d CVMs) from %s\n", nfiles, cvm_count, dir);
+        }
+    }
+#else
+    else { LOG("disc: cannot read the disc map %s\n", mapfile); return 0; }
+#endif
+#if TOA_PATCHED_ISO_SYNC
+    if (iso_h >= 0 && nfiles > 0) {
+        uint8_t pvd[2048];
+        if (hle_plat_pread(iso_h, 16ULL * 2048ULL, pvd, 2048) == 2048 &&
+            pvd[0] == 1 && memcmp(pvd + 1, "CD001", 5) == 0) {
+            uint32_t root_lsn = (uint32_t)pvd[158] | ((uint32_t)pvd[159] << 8) |
+                                ((uint32_t)pvd[160] << 16) | ((uint32_t)pvd[161] << 24);
+            uint32_t root_sz  = (uint32_t)pvd[166] | ((uint32_t)pvd[167] << 8) |
+                                ((uint32_t)pvd[168] << 16) | ((uint32_t)pvd[169] << 24);
+            if (root_sz > 0 && root_sz <= 65536u) {
+                uint8_t *dirbuf = (uint8_t *)malloc(root_sz);
+                if (dirbuf && hle_plat_pread(iso_h, (uint64_t)root_lsn * 2048ULL, dirbuf, root_sz) == (int64_t)root_sz) {
+                    uint32_t off = 0;
+                    int updated = 0;
+                    while (off < root_sz) {
+                        uint8_t rlen = dirbuf[off];
+                        if (rlen == 0) { off = (off + 2048u) & ~2047u; continue; }
+                        if (off + rlen > root_sz) break;
+                        uint8_t flags = dirbuf[off + 25];
+                        uint8_t nlen  = dirbuf[off + 32];
+                        if (!(flags & 2u) && nlen > 0 && off + 33u + nlen <= root_sz) {
+                            char nm[96];
+                            size_t k = 0;
+                            for (uint8_t j = 0; j < nlen && k + 1 < sizeof(nm); j++) {
+                                char ch = (char)dirbuf[off + 33u + j];
+                                if (ch == ';') break;
+                                nm[k++] = (char)toupper((unsigned char)ch);
+                            }
+                            if (k > 0 && nm[k - 1] == '.') k--;
+                            nm[k] = '\0';
+                            uint32_t flsn = (uint32_t)dirbuf[off + 2] | ((uint32_t)dirbuf[off + 3] << 8) |
+                                            ((uint32_t)dirbuf[off + 4] << 16) | ((uint32_t)dirbuf[off + 5] << 24);
+                            uint32_t fsz  = (uint32_t)dirbuf[off + 10] | ((uint32_t)dirbuf[off + 11] << 8) |
+                                            ((uint32_t)dirbuf[off + 12] << 16) | ((uint32_t)dirbuf[off + 13] << 24);
+                            for (int i = 0; i < nfiles; i++) {
+                                char key[96];
+                                snprintf(key, sizeof(key), "%s", files[i].iso);
+                                size_t kl = strlen(key);
+                                if (kl > 0 && key[kl - 1] == '.') key[kl - 1] = '\0';
+                                if (strcmp(key, nm) == 0) {
+                                    if (files[i].lsn != flsn || files[i].size != fsz) {
+                                        LOG("disc: ISO sync %s LSN %u->%u size %u->%u\n",
+                                            nm, files[i].lsn, flsn, files[i].size, fsz);
+                                        files[i].lsn = flsn;
+                                        files[i].size = fsz;
+                                        updated++;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        off += rlen;
+                    }
+                    if (updated > 0) {
+                        s_iso_meta_from_iso = 1;
+                        LOG("disc: synced %d modified ISO9660 entries from toa.iso (using live ISO metadata)\n", updated);
+                    }
+                }
+                free(dirbuf);
+            }
+        }
+    }
+#endif
     if (nfiles > 1) qsort(files, (size_t)nfiles, sizeof *files, cmp_disc_lsn);
     LOG("disc: %d files mapped from %s, files in %s\n", nfiles, mapfile, dir);
     return nfiles > 0;
@@ -356,7 +571,8 @@ int hle_disc_read_lsn(uint32_t lsn, uint32_t nsect, void *dst)
         if (lsn + s < meta_sectors) {
             uint32_t cnt = meta_sectors - (lsn + s);
             if (cnt > nsect - s) cnt = nsect - s;
-            if (hle_plat_pread(meta_h, (uint64_t)(lsn + s) * 2048, out + (size_t)s * 2048, cnt * 2048) != (int64_t)cnt * 2048) {
+            int mh = (s_iso_meta_from_iso && iso_h >= 0) ? iso_h : meta_h;
+            if (hle_plat_pread(mh, (uint64_t)(lsn + s) * 2048, out + (size_t)s * 2048, cnt * 2048) != (int64_t)cnt * 2048) {
                 memset(out + (size_t)s * 2048, 0, (size_t)cnt * 2048);
                 ok = -1;
             }
@@ -403,7 +619,8 @@ int hle_disc_read_lsn_quiet(uint32_t lsn, uint32_t nsect, void *dst)
         if (lsn + s < meta_sectors) {
             uint32_t cnt = meta_sectors - (lsn + s);
             if (cnt > nsect - s) cnt = nsect - s;
-            if (hle_plat_pread(meta_h, (uint64_t)(lsn + s) * 2048, out + (size_t)s * 2048, cnt * 2048) != (int64_t)cnt * 2048) {
+            int mh = (s_iso_meta_from_iso && iso_h >= 0) ? iso_h : meta_h;
+            if (hle_plat_pread(mh, (uint64_t)(lsn + s) * 2048, out + (size_t)s * 2048, cnt * 2048) != (int64_t)cnt * 2048) {
                 memset(out + (size_t)s * 2048, 0, (size_t)cnt * 2048);
                 ok = -1;
             }
@@ -429,12 +646,18 @@ int hle_disc_read_lsn_quiet(uint32_t lsn, uint32_t nsect, void *dst)
         uint64_t foff = (uint64_t)first * 2048, want = (uint64_t)cnt * 2048;
         int64_t r = -1;
         if (f->h < 0) {                                    /* open_entry without its log lines */
-            char path[512];
-            snprintf(path, sizeof path, "%s/%s", hle_disc_dir, f->rel);
-            for (int i = 0; i < noverrides; i++)
-                if (strcmp(overrides[i].iso, f->iso) == 0) snprintf(path, sizeof path, "%s", overrides[i].path);
-            f->h = hle_plat_open(path);
-            if (f->h < 0 && iso_h >= 0) { f->h = iso_h; f->in_iso = 1; }
+            if (try_open_lang_override(f, 1) < 0) {
+                char path[512];
+                snprintf(path, sizeof path, "%s/%s", hle_disc_dir, f->rel);
+                for (int i = 0; i < noverrides; i++)
+                    if (strcmp(overrides[i].iso, f->iso) == 0) snprintf(path, sizeof path, "%s", overrides[i].path);
+                f->h = hle_plat_open(path);
+                if (f->h >= 0) {
+                    int64_t sz = hle_plat_size(f->h);
+                    if (sz > 0 && (uint32_t)sz != f->size) f->size = (uint32_t)sz;
+                }
+                if (f->h < 0 && iso_h >= 0) { f->h = iso_h; f->in_iso = 1; }
+            }
         }
         if (f->h >= 0 && foff < f->size) {
             uint32_t n = cnt * 2048;

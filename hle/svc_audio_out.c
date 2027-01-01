@@ -38,11 +38,21 @@ uint32_t svc_aud_ring_push(SvcAudRing *r, const int16_t *st, uint32_t n)
     return k;
 }
 
+#ifndef TOA_WAVE16_AUDIO_REBUF
+#define TOA_WAVE16_AUDIO_REBUF 1
+#endif
+
 uint32_t svc_aud_ring_pop(SvcAudRing *r, int16_t *st, uint32_t n)
 {
     uint32_t rd = LOAD(r->rd), wr = LOAD(r->wr), lvl = wr - rd;
     int muted = LOAD(r->muted);
+#if TOA_AUDIO_TRANSITION_SMOOTH && TOA_WAVE16_AUDIO_REBUF
+    /* If already in underrun, wait until at least 2 full grains (1024 frames ~21ms)
+     * are buffered before resuming, preventing partial-grain sound/silence chopping. */
+    uint32_t k = (muted || (r->in_underrun && lvl < (SVC_AUD_GRAIN * 2u))) ? 0u : (n < lvl ? n : lvl);
+#else
     uint32_t k = muted ? 0 : (n < lvl ? n : lvl);
+#endif
     for (uint32_t i = 0; i < k; i++) {
         uint32_t s = (rd + i) % SVC_AUD_CAP;
         st[2 * i] = r->buf[2 * s];
@@ -90,8 +100,35 @@ uint32_t svc_aud_ring_pop(SvcAudRing *r, int16_t *st, uint32_t n)
     return k;
 }
 
+#ifndef TOA_WAVE16_AUDIO_FLUSH_CUSHION
+#define TOA_WAVE16_AUDIO_FLUSH_CUSHION 1
+#endif
+#if TOA_WAVE16_AUDIO_FLUSH_CUSHION
+#define SVC_AUD_FLUSH_CUSHION 8192u /* ~170.7ms silence cushion @ 48kHz (covers ~107ms pre-battle BGM/voice switch) */
+#endif
+
 void svc_aud_ring_mute(SvcAudRing *r, int on) { STORE(r->muted, on ? 1 : 0); }
-void svc_aud_ring_flush(SvcAudRing *r) { STORE(r->rd, LOAD(r->wr)); }
+void svc_aud_ring_flush(SvcAudRing *r)
+{
+#if TOA_WAVE16_AUDIO_FLUSH_CUSHION
+    uint32_t wr = r->wr;
+    uint32_t rd = LOAD(r->rd);
+    if ((wr - rd) + SVC_AUD_FLUSH_CUSHION < SVC_AUD_CAP) {
+        uint32_t idx = wr & (SVC_AUD_CAP - 1u);
+        uint32_t first = SVC_AUD_CAP - idx;
+        if (first >= SVC_AUD_FLUSH_CUSHION) {
+            memset(&r->buf[2u * idx], 0, (size_t)SVC_AUD_FLUSH_CUSHION * 4u);
+        } else {
+            memset(&r->buf[2u * idx], 0, (size_t)first * 4u);
+            memset(&r->buf[0], 0, (size_t)(SVC_AUD_FLUSH_CUSHION - first) * 4u);
+        }
+        STORE(r->wr, wr + SVC_AUD_FLUSH_CUSHION);
+        STORE(r->rd, wr);
+        return;
+    }
+#endif
+    STORE(r->rd, LOAD(r->wr));
+}
 
 #ifdef __vita__
 #include <psp2/audioout.h>

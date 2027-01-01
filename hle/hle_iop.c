@@ -59,7 +59,14 @@ static uint32_t dtx_next_handle = 1;
 #define RNA_MAX_PLY   16
 #define SJX_Q_CAP     256u
 #define SJX_DONE_CAP  512u
+#ifndef TOA_WAVE16_AUDIO_GRAIN_512
+#define TOA_WAVE16_AUDIO_GRAIN_512 1
+#endif
+#if TOA_WAVE16_AUDIO_GRAIN_512
+#define RNA_MIX_GRAIN 512u
+#else
 #define RNA_MIX_GRAIN 256u
+#endif
 #if TOA_AUDIO_TRANSITION_SMOOTH
 #define RNA_TARGET_LVL 32768u /* ~682ms @ 48kHz (absorbs scene/battle load stalls) */
 #else
@@ -199,8 +206,8 @@ static void rna_mix_pump(void)
 {
 #ifdef __vita__
     dtx_audio_ensure_init();
-    int16_t tmp_l[RNA_MIX_GRAIN + 4], tmp_r[RNA_MIX_GRAIN + 4], mix_st[RNA_MIX_GRAIN * 2];
-    int32_t acc_l[RNA_MIX_GRAIN], acc_r[RNA_MIX_GRAIN];
+    static int16_t tmp_l[RNA_MIX_GRAIN + 4], tmp_r[RNA_MIX_GRAIN + 4], mix_st[RNA_MIX_GRAIN * 2];
+    static int32_t acc_l[RNA_MIX_GRAIN], acc_r[RNA_MIX_GRAIN];
 
     while (svc_audio_out_level() < RNA_TARGET_LVL) {
         uint32_t max_n = 0u;

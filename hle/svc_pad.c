@@ -50,7 +50,10 @@ uint32_t svc_pad_touch_bits(const SvcTouchSample *front, const SvcTouchSample *b
                             const SvcPanel *pb, const SvcTouchCfg *c)
 {
     uint32_t b = 0;
-    if (c->front_triggers) b |= zone_bits(front, pf, c->margin, 1, PAD_H_REAR_TL, PAD_H_REAR_TR);
+    if (c->front_triggers == 2) {
+        b |= zone_bits(front, pf, c->margin, 1, PAD_H_REAR_TL, PAD_H_REAR_TR);
+        b |= zone_bits(back, pb, c->margin, 1, PAD_H_REAR_TL, PAD_H_REAR_TR);
+    } else if (c->front_triggers) b |= zone_bits(front, pf, c->margin, 1, PAD_H_REAR_TL, PAD_H_REAR_TR);
     else b |= zone_bits(back, pb, c->margin, 1, PAD_H_REAR_TL, PAD_H_REAR_TR);
     if (c->l3r3_front) b |= zone_bits(front, pf, c->margin, 0, PAD_H_REAR_BL, PAD_H_REAR_BR);
     else b |= zone_bits(back, pb, 0, 0, PAD_H_REAR_BL, PAD_H_REAR_BR);   /* the old rear quadrants (no margin) */
@@ -98,10 +101,13 @@ static int cfg_int(const char *key, int def, int lo, int hi)
 
 void svc_pad_vita_init(void)
 {
+#ifndef TOA_BOTH_TOUCH_TRIGGERS
+#define TOA_BOTH_TOUCH_TRIGGERS 1
+#endif
     g_layout = cfg_int("pad_layout", 1, 0, 1);
     int dz = g_layout ? cfg_int("pad_deadzone", 12, 0, 127) : 0;
     g_tc.margin = cfg_int("touch_x_margin", 100, 0, 600);
-    g_tc.front_triggers = cfg_int("front_touch_triggers", 1, 0, 1);
+    g_tc.front_triggers = cfg_int("front_touch_triggers", TOA_BOTH_TOUCH_TRIGGERS ? 2 : 1, 0, 2);
     const char *l3 = hle_cfg_get("pad_touch_l3r3");
     g_tc.l3r3_front = !(l3 && !strcmp(l3, "rear"));
     pad_init(&g_core, PAD_PROFILE_LEGACY, dz);
@@ -117,7 +123,8 @@ void svc_pad_vita_init(void)
     }
     LOG("vita pad (065): pad_layout=%d (%s); L2/R2 %s top half, L3/R3 %s bottom half, touch_x_margin=%d, "
         "pad_deadzone=%d; rear panel %d..%d x %d..%d, front %d..%d x %d..%d\n", g_layout,
-        g_layout ? "touch zones" : "rear quadrants", g_tc.front_triggers ? "front" : "rear",
+        g_layout ? "touch zones" : "rear quadrants",
+        (g_tc.front_triggers == 2) ? "front+rear" : (g_tc.front_triggers ? "front" : "rear"),
         g_tc.l3r3_front ? "front" : "rear", g_tc.margin, dz, g_panel.min_x, g_panel.max_x, g_panel.min_y,
         g_panel.max_y, g_front.min_x, g_front.max_x, g_front.min_y, g_front.max_y);
     g_init = 1;

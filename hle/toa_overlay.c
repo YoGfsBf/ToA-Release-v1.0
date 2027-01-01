@@ -15,6 +15,11 @@
 #include "hle_memcard.h"
 #include "gxv.h"
 #include "toa_overlay.h"
+#include "toa_lang.h"
+
+#ifndef TOA_OVERLAY_I18N
+#define TOA_OVERLAY_I18N 1
+#endif
 
 extern uint32_t svc_pad_last_buttons(void);
 
@@ -37,6 +42,8 @@ extern void __real_fn_002e4b80(R5900Ctx *c);
 extern void __real_ov1_fn_0067e650(R5900Ctx *c);
 extern void __real_ov1_fn_0064f3c0(R5900Ctx *c);
 extern void __real_ov1_fn_0064cbf0(R5900Ctx *c);
+extern void __real_ov1_fn_0067bc70(R5900Ctx *c);
+extern void __real_fn_00371100(R5900Ctx *c);
 void __wrap_ov1_fn_00662f60(R5900Ctx *c) { __real_ov1_fn_00662f60(c); }
 void __wrap_ov1_fn_00663030(R5900Ctx *c) { __real_ov1_fn_00663030(c); }
 void __wrap_ov1_fn_0069b310(R5900Ctx *c) { __real_ov1_fn_0069b310(c); }
@@ -45,6 +52,8 @@ void __wrap_fn_002e4b80(R5900Ctx *c)     { __real_fn_002e4b80(c); }
 void __wrap_ov1_fn_0067e650(R5900Ctx *c) { __real_ov1_fn_0067e650(c); }
 void __wrap_ov1_fn_0064f3c0(R5900Ctx *c) { __real_ov1_fn_0064f3c0(c); }
 void __wrap_ov1_fn_0064cbf0(R5900Ctx *c) { __real_ov1_fn_0064cbf0(c); }
+void __wrap_ov1_fn_0067bc70(R5900Ctx *c) { __real_ov1_fn_0067bc70(c); }
+void __wrap_fn_00371100(R5900Ctx *c)     { __real_fn_00371100(c); }
 #else
 
 /* --------------------------------------------------------------------------
@@ -169,6 +178,7 @@ static const uint8_t s_font5x7[95][7] = {
 #define OFF_MAX_TP        0x58u
 #define OFF_PATK          0x5Cu
 #define OFF_FATK          0x64u
+#define OFF_CCORE         0x80u  /* uint32_t equipped Capacity Core ID (cobj+0x90; 0=None, 92..121, 121=Tutti) */
 #define OFF_EQUIP_ARTES   0x90u  /* 4 x uint16_t directional Circle Arte slots (O, Up+O, Dn+O, L/R+O) */
 #define OFF_ARTES         0x9Cu
 #define OFF_ARTE_USES     0xA8u  /* 36 x uint16_t per-character Arte usage counts */
@@ -178,6 +188,7 @@ static const uint8_t s_font5x7[95][7] = {
 #define NUM_RECIPES       20
 #define ADDR_KILLS_BASE   0x006D4A28u
 #define ADDR_TUTTI_CORE   0x006D2CB8u
+#define TUTTI_CORE_ID     121u   /* 0x79: gs(0x6D2860)+991+121 = 0x006D2CB8 */
 #define ADDR_PARTY_SLOTS  0x006D2EC1u /* save(0x6D2860)+1633: 8 party slots (0..3 active, 4..7 bench; 1..7 char IDs, 0=empty) */
 #define ADDR_ENEMY_FLAGS  0x0070F924u /* gs(0x6D2860)+0x3D0C4: 320 enemy Magic Lens flags (fn_002300d0/f0: 0x02|0x20|0x40=0x62) */
 #define NUM_ENEMIES       320
@@ -198,6 +209,8 @@ static const uint8_t s_font5x7[95][7] = {
 #define CHEAT_DROP_STEAL  (1u << 10) /* 100% enemy item drop & steal success rate */
 #define CHEAT_SOLO_MODE   (1u << 11) /* Solo battle mode (Slot 1 only; restores party after) */
 #define CHEAT_1HP_ENEMY   (1u << 12) /* 1-Hit KO: locks all living battle enemies to 1 HP */
+#define CHEAT_SMART_ITEMS (1u << 13) /* AI executes requested battle items immediately (no 3s delay/cooldown) */
+#define CHEAT_MULTI_TUTTI (1u << 14) /* Allows any number of party members to equip Tutti in C.Core menu */
 
 typedef struct {
     uint32_t magic;
@@ -259,7 +272,8 @@ typedef struct {
 } CheatItem;
 
 enum {
-    ACT_SAVE_BANK = 1,
+    ACT_LANGUAGE = 1,
+    ACT_SAVE_BANK,
     ACT_AUTO_ADV,
     ACT_60FPS_FIELD,
     ACT_HAIR,
@@ -269,7 +283,9 @@ enum {
     ACT_REFILL_TOOLS,
     ACT_REFILL_FOOD,
     ACT_ALL_CORES,
+    ACT_EQUIP_TUTTI,
     ACT_MAX_FS,
+    ACT_MAX_FSC_LVLS,
     ACT_ALL_ARTES,
     ACT_ALL_TITLES,
     ACT_BOOST_KILLS,
@@ -284,6 +300,7 @@ enum {
 #endif
 
 static const CheatItem s_cheat_items[] = {
+    {"Language / Idioma / Langue",    "Switches overlay & lang/<code>/ patch language (auto-saved)", 0, ACT_LANGUAGE},
     {"Auto-Advance Voiced Text",      "Auto-advances dialogue boxes right after voice audio ends", 0, ACT_AUTO_ADV},
 #if TOA_SHOW_60FPS_FIELD_TOGGLE
     {"60 FPS Field (Beta)",           "Unlocks 60 FPS in towns & fields with dt=1/60 (toggle live)", 0, ACT_60FPS_FIELD},
@@ -291,6 +308,8 @@ static const CheatItem s_cheat_items[] = {
     {"Save Card Bank (400 Slots)",    "Cycles 8 virtual memory cards (50 slots each; B1=default)", 0, ACT_SAVE_BANK},
     {"100% Drop & Steal Rate",        "Guarantees enemy item drops & 100% steal success",         CHEAT_DROP_STEAL, 0},
     {"1-Hit KO (Enemies 1 HP)",       "Drops all living enemies in battle to 1 HP (toggle live)",  CHEAT_1HP_ENEMY,  0},
+    {"Smart AI Items (No Delay)",     "Skips AI item request countdown & battle item cooldown",    CHEAT_SMART_ITEMS, 0},
+    {"Everyone Can Equip Tutti",      "Lets multiple party members equip Tutti in C.Core menu",    CHEAT_MULTI_TUTTI, 0},
     {"Solo Battle Mode (Leader Only)","Fight battles solo as Slot 1; full party restores after",  CHEAT_SOLO_MODE,  0},
     {"Party Swap: Slot 1 (Leader)",   "Cycles any character (incl. Asch) into Battle Slot 1",     0, ACT_PARTY_0},
     {"Party Swap: Slot 2",            "Cycles any character or Empty into Battle Slot 2",         0, ACT_PARTY_1},
@@ -311,7 +330,9 @@ static const CheatItem s_cheat_items[] = {
     {"Refill Gels & Tools (x15)",     "One-shot: sets all Gels, Bottles & Herbs to 15",           0, ACT_REFILL_TOOLS},
     {"Refill Food Ingredients (x15)", "One-shot: sets all cooking ingredients to 15",             0, ACT_REFILL_FOOD},
     {"Unlock All Capacity Cores",     "One-shot: adds x1 of every C.Core (incl. Tutti)",          0, ACT_ALL_CORES},
+    {"Equip Tutti on Everyone",       "One-shot: unlocks & equips Tutti on all 7 characters",       0, ACT_EQUIP_TUTTI},
     {"Max FS Chambers (x98 All 4)",   "One-shot: sets Carmine/Cobalt/Grass/Sunlight to 98",       0, ACT_MAX_FS},
+    {"Max FSC Levels (All Artes)",    "One-shot: maxes all 4 FS Chamber levels (Lv5) on all artes", 0, ACT_MAX_FSC_LVLS},
     {"Unlock All Artes (All 7)",      "One-shot: unlocks all artes for all 7 characters",         0, ACT_ALL_ARTES},
     {"Unlock All Titles (All 7)",     "One-shot: unlocks all titles for all 7 characters",        0, ACT_ALL_TITLES},
     {"Boost Catalyst Kills (+1000)",  "One-shot: adds +1000 kills to all 7 (Catalyst power)",     0, ACT_BOOST_KILLS},
@@ -678,6 +699,13 @@ static void run_cheat_action(int act)
         set_toast(g_toa_60fps_field ? "60 FPS Field: ON (dt=1/60)" : "60 FPS Field: OFF (30 FPS stock)");
         return;
     }
+    if (act == ACT_LANGUAGE) {
+        int nl = toa_lang_cycle(1);
+        char msg[64];
+        snprintf(msg, sizeof(msg), "Lang: %s [%s]", toa_lang_name(nl), toa_lang_tag());
+        set_toast(msg);
+        return;
+    }
     if (act == ACT_SAVE_BANK) {
         int nxt = (s_cheats.save_bank + 1) % 8;
         if (!hle_mc_set_bank(nxt)) {
@@ -748,13 +776,41 @@ static void run_cheat_action(int act)
         for (uint32_t a = 0x006D2C9Bu; a <= 0x006D2CB8u; a++) sb_(a, 1u);
         set_toast("All Capacity Cores unlocked (incl. Tutti)!");
         break;
+    case ACT_EQUIP_TUTTI:
+        s_cheated_cores = 1;
+        if (gb(ADDR_TUTTI_CORE) == 0u) sb_(ADDR_TUTTI_CORE, 1u);
+        for (int i = 0; i < NUM_CHARS; i++)
+            sw_(ADDR_CHAR_BASE + (uint32_t)i * CHAR_STRIDE + OFF_CCORE, TUTTI_CORE_ID);
+        set_toast("Tutti equipped on all 7 characters!");
+        break;
     case ACT_MAX_FS:
         for (uint32_t a = 0x006D2CB9u; a <= 0x006D2CBCu; a++) sb_(a, 98u);
         set_toast("All 4 FS Chambers set to x98!");
         break;
+    case ACT_MAX_FSC_LVLS: {
+        /* fn_00231520: char_obj = 0x006D2EF0 + i*0x350 (= ADDR_CHAR_BASE - 0x10).
+         * fn_00289980: fsc_pts[arte][type 1..4] = u16 at char_obj + 318 + arte*12 + type*2.
+         * fn_00375e68: 100 (0x64) = Lv5 MAX. */
+        for (int i = 0; i < NUM_CHARS; i++) {
+            uint32_t cobj = (ADDR_CHAR_BASE - 0x10u) + (uint32_t)i * CHAR_STRIDE;
+            uint32_t tbl  = gw(cobj + 0xA8u);
+            uint32_t n    = (tbl >= 0x00100000u && tbl < 0x02000000u) ? gw(tbl) : 36u;
+            if (n == 0u || n > 36u) n = 36u;
+            for (uint32_t a = 0u; a < n; a++) {
+                uint32_t base = cobj + 318u + a * 12u;
+                for (uint32_t t = 1u; t <= 4u; t++) {
+                    sh_(base + t * 2u, 100u);
+                }
+            }
+        }
+        set_toast("All FSC levels maxed (Lv5) for all 7 chars!");
+        break;
+    }
     case ACT_ALL_ARTES: {
+        /* Anise (idx 3): clear Tokunaga doll-head artes (bits 13..18, 23..24 = 0x0187E000):
+         * Demon Breath, Stone Head, Pow Hammer, Inspect Eye, Beast, X-BUSTER, Resurrection, Divine Saber */
         static const uint32_t masks[NUM_CHARS] = {
-            0xFFFFFFFFu, 0xFFDFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+            0xFFFFFFFFu, 0xFFDFFFFFu, 0xFFFFFFFFu, 0xFE781FFFu,
             0xFFFFF7FFu, 0xFFFFFF7Fu, 0xFFFFFFFFu
         };
         for (int i = 0; i < NUM_CHARS; i++)
@@ -1092,6 +1148,15 @@ void toa_overlay_input(uint32_t btn)
         g_toa_overlay_open = 0;
         return;
     }
+#if TOA_OVERLAY_I18N
+    if (pressed & SCE_CTRL_TRIANGLE) {
+        int nl = toa_lang_cycle(1);
+        char msg[64];
+        snprintf(msg, sizeof(msg), "Lang: %s [%s]", toa_lang_name(nl), toa_lang_tag());
+        set_toast(msg);
+        return;
+    }
+#endif
 #ifdef TOA_TRACKERS_ONLY
     if (s_tab != 1 && s_tab != 2) s_tab = 1;
     if (pressed & SCE_CTRL_LTRIGGER) {
@@ -1214,12 +1279,93 @@ void toa_overlay_input(uint32_t btn)
 #define OVL_NDC_X(x) (((x) / 640.0f) * 2.0f - 1.0f)
 #define OVL_NDC_Y(y) (1.0f - ((y) / 448.0f) * 2.0f)
 
+/* Extended Latin-1 glyphs (slots 96..120 in 128x128 atlas) for ES/FR/DE/IT/PT */
+static const uint8_t s_font_ext[25][7] = {
+    {0x02,0x04,0x0E,0x01,0x0F,0x11,0x0F}, /* 0: a acute */
+    {0x02,0x04,0x0E,0x11,0x1F,0x10,0x0E}, /* 1: e acute */
+    {0x02,0x04,0x00,0x0C,0x04,0x04,0x0E}, /* 2: i acute */
+    {0x02,0x04,0x0E,0x11,0x11,0x11,0x0E}, /* 3: o acute */
+    {0x02,0x04,0x11,0x11,0x11,0x13,0x0D}, /* 4: u acute */
+    {0x0D,0x12,0x00,0x1E,0x11,0x11,0x11}, /* 5: n tilde */
+    {0x0A,0x00,0x11,0x11,0x11,0x13,0x0D}, /* 6: u umlaut */
+    {0x08,0x04,0x0E,0x01,0x0F,0x11,0x0F}, /* 7: a grave */
+    {0x08,0x04,0x0E,0x11,0x1F,0x10,0x0E}, /* 8: e grave */
+    {0x08,0x04,0x00,0x0C,0x04,0x04,0x0E}, /* 9: i grave */
+    {0x08,0x04,0x0E,0x11,0x11,0x11,0x0E}, /* 10: o grave */
+    {0x08,0x04,0x11,0x11,0x11,0x13,0x0D}, /* 11: u grave */
+    {0x04,0x0A,0x0E,0x11,0x1F,0x10,0x0E}, /* 12: e circumflex */
+    {0x04,0x0A,0x0E,0x01,0x0F,0x11,0x0F}, /* 13: a circumflex */
+    {0x04,0x0A,0x0E,0x11,0x11,0x11,0x0E}, /* 14: o circumflex */
+    {0x0A,0x00,0x0E,0x01,0x0F,0x11,0x0F}, /* 15: a umlaut */
+    {0x0A,0x00,0x0E,0x11,0x11,0x11,0x0E}, /* 16: o umlaut */
+    {0x00,0x0E,0x10,0x10,0x0E,0x04,0x08}, /* 17: c cedilla */
+    {0x0D,0x12,0x0E,0x01,0x0F,0x11,0x0F}, /* 18: a tilde */
+    {0x0D,0x12,0x0E,0x11,0x11,0x11,0x0E}, /* 19: o tilde */
+    {0x0C,0x12,0x12,0x1C,0x12,0x12,0x1C}, /* 20: sharp s */
+    {0x04,0x00,0x04,0x08,0x10,0x11,0x0E}, /* 21: inverted ? */
+    {0x04,0x00,0x04,0x04,0x04,0x04,0x04}, /* 22: inverted ! */
+    {0x0D,0x12,0x11,0x19,0x15,0x13,0x11}, /* 23: N tilde */
+    {0x04,0x0A,0x00,0x0C,0x04,0x04,0x0E}, /* 24: i circumflex */
+};
+
+static int decode_utf8_glyph(const char **pp)
+{
+    const unsigned char *p = (const unsigned char *)(*pp);
+    unsigned char c = *p++;
+    if (c < 0x80u) {
+        *pp = (const char *)p;
+        if (c < 32u || c > 126u) return '?' - 32;
+        return (int)(c - 32u);
+    }
+    if ((c == 0xC2u || c == 0xC3u) && p[0] >= 0x80u) {
+        uint32_t cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(p[0] & 0x3Fu);
+        *pp = (const char *)(p + 1);
+        switch (cp) {
+            case 0x00E1: case 0x00C1: return 96 + 0;
+            case 0x00E9: case 0x00C9: return 96 + 1;
+            case 0x00ED: case 0x00CD: return 96 + 2;
+            case 0x00F3: case 0x00D3: return 96 + 3;
+            case 0x00FA: case 0x00DA: return 96 + 4;
+            case 0x00F1: return 96 + 5;
+            case 0x00D1: return 96 + 23;
+            case 0x00FC: case 0x00DC: return 96 + 6;
+            case 0x00E0: case 0x00C0: return 96 + 7;
+            case 0x00E8: case 0x00C8: return 96 + 8;
+            case 0x00EC: case 0x00CC: return 96 + 9;
+            case 0x00F2: case 0x00D2: return 96 + 10;
+            case 0x00F9: case 0x00D9: return 96 + 11;
+            case 0x00EA: case 0x00CA: return 96 + 12;
+            case 0x00E2: case 0x00C2: return 96 + 13;
+            case 0x00F4: case 0x00D4: return 96 + 14;
+            case 0x00E4: case 0x00C4: return 96 + 15;
+            case 0x00F6: case 0x00D6: return 96 + 16;
+            case 0x00E7: case 0x00C7: return 96 + 17;
+            case 0x00E3: case 0x00C3: return 96 + 18;
+            case 0x00F5: case 0x00D5: return 96 + 19;
+            case 0x00DF: return 96 + 20;
+            case 0x00BF: return 96 + 21;
+            case 0x00A1: return 96 + 22;
+            case 0x00EE: case 0x00CE: return 96 + 24;
+            default: return '?' - 32;
+        }
+    }
+    *pp = (const char *)p;
+    return '?' - 32;
+}
+
+static size_t utf8_glyph_count(const char *s)
+{
+    size_t n = 0;
+    while (*s) { decode_utf8_glyph(&s); n++; }
+    return n;
+}
+
 static void ensure_font_tex(void)
 {
     if (s_font_tex > 0) return;
-    s_font_tex = gxv_tex_create(128, 64);
+    s_font_tex = gxv_tex_create(128, 128);
     if (s_font_tex <= 0) return;
-    static uint32_t atlas[128 * 64];
+    static uint32_t atlas[128 * 128];
     memset(atlas, 0, sizeof(atlas));
     for (int ch = 0; ch < 95; ch++) {
         int gx = (ch & 15) * 8;
@@ -1232,7 +1378,375 @@ static void ensure_font_tex(void)
             }
         }
     }
+    for (int ch = 0; ch < 25; ch++) {
+        int slot = 96 + ch;
+        int gx = (slot & 15) * 8;
+        int gy = (slot >> 4) * 8;
+        for (int row = 0; row < 7; row++) {
+            uint8_t bits = s_font_ext[ch][row];
+            for (int col = 0; col < 5; col++) {
+                if (bits & (0x10u >> col))
+                    atlas[(gy + row) * 128 + (gx + col + 1)] = 0xFFFFFFFFu;
+            }
+        }
+    }
     gxv_tex_update(s_font_tex, atlas, 128 * 4);
+}
+
+/* Localized UI chrome table (0=EN, 1=ES, 2=FR, 3=DE, 4=IT, 5=PT; JA -> EN) */
+typedef struct {
+    const char *tab_cheats, *tab_quests, *tab_catalyst, *tab_combat;
+    const char *tab_sq_rel, *tab_da_rel;
+    const char *title_lbl;
+    const char *flt_all, *flt_todo, *flt_a1, *flt_a2, *flt_a3;
+    const char *flt_hdr, *done_hdr, *missable, *all_done;
+    const char *when_lbl, *where_lbl, *reward_lbl;
+    const char *load_save_cat, *status_lbl, *awakened, *sealed, *owned_lbl, *kills_lbl, *loc_lbl;
+    const char *cat_tbl_hdr, *cat_bonus_lbl, *cat_base_patk, *cat_base_fatk;
+    const char *cbt_setb, *cbt_fof, *cbt_ai, *cbt_autofill;
+    const char *cbt_char_lbl, *cbt_uses_lbl, *cbt_load_save;
+    const char *cbt_tip1, *cbt_tip2, *cbt_tip3;
+    const char *ftr_t0, *ftr_t1, *ftr_t2, *ftr_t3;
+} OvlI18n;
+
+static const OvlI18n s_i18n[6] = {
+    { /* EN */
+        "CHEATS", "QUESTS", "CATALYST", "COMBAT", "SIDEQUESTS", "DEVIL ARMS", "TITLE",
+        "ALL", "TODO", "ACT 1", "ACT 2", "ACT 3",
+        "FILTER", "COMPLETED", "MISSABLE", "All quests in this filter completed!",
+        "WHEN", "WHERE", "REWARD",
+        "Load a save file to inspect live Catalyst Weapon stats.",
+        "STATUS", "AWAKENED", "SEALED  ", "OWNED", "TOTAL KILLS", "LOCATION",
+        "OWN  CHAR     WEAPON           KILLS    ATK BONUS   CAP (9999)",
+        "CATALYST BONUS", "BASE P.ATK", "BASE F.ATK",
+        "L-Hold Arte Set B (8-Arte Mode)", "Altered Arte Unlock Rule", "Party AI Enhancement (No Idle)", "Auto-Fill Top 4 Altered Artes",
+        "Character", "MAX USES", "[LOAD SAVE]",
+        "HOLD L + O/DIR IN BATTLE FOR SET B (AUTO-RESTORES SET A ON RELEASE)",
+        "Altered Artes chain: Normal > Base > Arcane > Altered > Mystic.",
+        "[L/R/X] Edit Slot   [SQ] Clear   [L-Hold + R-Stick = 12 Artes]",
+        "[L/R] Tab  [X] Toggle/Run  [TRI] Lang  [O] Close",
+        "[L/R] Tab  [SQ] Filter  [X] Check  [TRI] Lang  [O] Close",
+        "[L/R] Tab  [UP/DN] Inspect  [TRI] Lang  [O] Close",
+        "[L/R] Tab  [L/R/X] Edit  [SQ] Clear  [TRI] Lang  [O] Close"
+    },
+    { /* ES */
+        "TRUCOS", "MISIONES", "MALDITAS", "COMBATE", "MISIONES", "ARMAS MALD.", "TÍTULO",
+        "TODAS", "PEND.", "ACTO 1", "ACTO 2", "ACTO 3",
+        "FILTRO", "COMPLETADAS", "PERDIBLE", "¡Todas las misiones completadas!",
+        "CUÁNDO", "DÓNDE", "PREMIO",
+        "Carga una partida para ver las Armas Malditas.",
+        "ESTADO", "DESPIERTA", "SELLADA ", "OBTEN.", "BAJAS TOT.", "LUGAR",
+        "OBT  PERS.    ARMA             BAJAS    BONO ATQ    TOPE (9999)",
+        "BONO MALDITA", "ATQ.F BASE", "ATQ.A BASE",
+        "Set B de Artes (Mantener L)", "Regla de Artes Alteradas", "IA Aliada Mejorada (Activa)", "Rellenar 4 Artes Alteradas",
+        "Personaje", "USOS MÁX", "[CARGAR]",
+        "MANTÉN L + O/DIR EN BATALLA PARA SET B (VUELVE A SET A AL SOLTAR)",
+        "Cadena Artes Alteradas: Normal > Base > Arcana > Alterada > Mística.",
+        "[IZQ/DER/X] Editar   [SQ] Borrar   [L + Stick Der. = 12 Artes]",
+        "[L/R] Pest.  [X] Activar  [TRI] Idioma  [O] Cerrar",
+        "[L/R] Pest.  [SQ] Filtro  [X] Marcar  [TRI] Idioma  [O] Cerrar",
+        "[L/R] Pest.  [ARR/ABJ] Ver  [TRI] Idioma  [O] Cerrar",
+        "[L/R] Pest.  [IZQ/DER/X] Editar  [SQ] Borrar  [TRI] Idioma"
+    },
+    { /* FR */
+        "TRICHE", "QUÊTES", "MAUDITES", "COMBAT", "QUÊTES", "ARMES MAUD.", "TITRE",
+        "TOUTES", "À FAIRE", "ACTE 1", "ACTE 2", "ACTE 3",
+        "FILTRE", "TERMINÉES", "MANQUABLE", "Toutes les quêtes terminées !",
+        "QUAND", "OÙ", "GAIN",
+        "Chargez une sauvegarde pour voir les Armes Maudites.",
+        "ÉTAT", "ÉVEILLÉE", "SCELLÉE ", "POSSÉDÉ", "KILLS TOT.", "LIEU",
+        "POS  PERSO    ARME             KILLS    BONUS ATQ   MAX (9999)",
+        "BONUS MAUDIT", "ATQ.P BASE", "ATQ.F BASE",
+        "Set B d'Artes (Maintenir L)", "Règle des Artes Altérés", "IA Alliée Améliorée", "Remplir 4 Artes Altérés",
+        "Personnage", "USAGES MAX", "[CHARGER]",
+        "MAINTENEZ L + O/DIR EN COMBAT POUR SET B (REVIENT AU SET A)",
+        "Chaîne Artes Altérés : Normal > Base > Arcane > Altéré > Mystique.",
+        "[G/D/X] Éditer   [SQ] Vider   [L + Stick Droit = 12 Artes]",
+        "[L/R] Ongl.  [X] Activer  [TRI] Langue  [O] Fermer",
+        "[L/R] Ongl.  [SQ] Filtre  [X] Cocher  [TRI] Langue  [O] Fermer",
+        "[L/R] Ongl.  [H/B] Voir  [TRI] Langue  [O] Fermer",
+        "[L/R] Ongl.  [G/D/X] Éditer  [SQ] Vider  [TRI] Langue"
+    },
+    { /* DE */
+        "CHEATS", "QUESTS", "TEUFELSW.", "KAMPF", "NEBENQUESTS", "TEUFELSWAFF.", "TITEL",
+        "ALLE", "OFFEN", "AKT 1", "AKT 2", "AKT 3",
+        "FILTER", "ERLEDIGT", "VERPASSB.", "Alle Quests in diesem Filter fertig!",
+        "WANN", "WO", "LOHN",
+        "Spielstand laden für Teufelswaffen-Werte.",
+        "STATUS", "ERWECKT ", "VERSIEG.", "BESITZ", "KILLS GES.", "ORT",
+        "BES  CHAR     WAFFE            KILLS    ANG-BONUS   MAX (9999)",
+        "WAFFEN-BONUS", "BASIS P.ANG", "BASIS F.ANG",
+        "L-Halten Arte-Set B (8 Artes)", "Geänderte Artes Freischalten", "Gruppen-KI Verbessert", "Top 4 Geänderte Artes füllen",
+        "Charakter", "MAX NUTZ", "[LADEN]",
+        "L + O/RICHTUNG IM KAMPF HALTEN FÜR SET B (LOSLASSEN = SET A)",
+        "Kette Geänderte Artes: Normal > Basis > Arkan > Geändert > Mystisch.",
+        "[L/R/X] Ändern   [SQ] Leeren   [L + Rechter Stick = 12 Artes]",
+        "[L/R] Tab  [X] Wahl  [TRI] Sprache  [O] Schließen",
+        "[L/R] Tab  [SQ] Filter  [X] Haken  [TRI] Sprache  [O] Zu",
+        "[L/R] Tab  [HOCH/RUNT] Wahl  [TRI] Sprache  [O] Zu",
+        "[L/R] Tab  [L/R/X] Ändern  [SQ] Leeren  [TRI] Sprache"
+    },
+    { /* IT */
+        "TRUCCHI", "MISSIONI", "MALEDETTE", "LOTTA", "MISSIONI", "ARMI MALED.", "TITOLO",
+        "TUTTE", "DA FARE", "ATTO 1", "ATTO 2", "ATTO 3",
+        "FILTRO", "COMPLETATE", "MANCABILE", "Tutte le missioni completate!",
+        "QUANDO", "DOVE", "PREMIO",
+        "Carica un salvataggio per vedere le Armi Maledette.",
+        "STATO", "RISVEGL.", "SIGILL. ", "POSSED.", "KILLS TOT.", "LUOGO",
+        "POS  PERS.    ARMA             KILLS    BONUS ATT   MAX (9999)",
+        "BONUS ARMA", "ATT.F BASE", "ATT.M BASE",
+        "Set B Arti (Tieni L)", "Regola Arti Alterate", "IA Alleata Migliorata", "Riempi 4 Arti Alterate",
+        "Personaggio", "USI MAX", "[CARICA]",
+        "TIENI L + O/DIR IN LOTTA PER SET B (TORNA A SET A AL RILASCIO)",
+        "Catena Arti Alterate: Normale > Base > Arcana > Alterata > Mistica.",
+        "[SX/DX/X] Modif.   [SQ] Pulisci   [L + Stick Destro = 12 Arti]",
+        "[L/R] Scheda  [X] Attiva  [TRI] Lingua  [O] Chiudi",
+        "[L/R] Scheda  [SQ] Filtro  [X] Segna  [TRI] Lingua  [O] Chiudi",
+        "[L/R] Scheda  [SU/GIÙ] Vedi  [TRI] Lingua  [O] Chiudi",
+        "[L/R] Scheda  [SX/DX/X] Modif.  [SQ] Pulisci  [TRI] Lingua"
+    },
+    { /* PT */
+        "TRAPAÇAS", "MISSÕES", "MALDITAS", "COMBATE", "MISSÕES", "ARMAS MALD.", "TÍTULO",
+        "TODAS", "PEND.", "ATO 1", "ATO 2", "ATO 3",
+        "FILTRO", "CONCLUÍDAS", "PERDÍVEL", "Todas as missões concluídas!",
+        "QUANDO", "ONDE", "PRÊMIO",
+        "Carregue um save para ver as Armas Malditas.",
+        "ESTADO", "DESPERTA", "SELADA  ", "OBTIDAS", "ABATES TOT.", "LOCAL",
+        "OBT  PERS.    ARMA             ABATES   BÔNUS ATQ   MAX (9999)",
+        "BÔNUS ARMA", "ATQ.F BASE", "ATQ.M BASE",
+        "Set B de Artes (Segurar L)", "Regra de Artes Alteradas", "IA Aliada Melhorada", "Preencher 4 Artes Alteradas",
+        "Personagem", "USOS MÁX", "[CARREGAR]",
+        "SEGURE L + O/DIR EM BATALHA PARA SET B (VOLTA AO SET A AO SOLTAR)",
+        "Cadeia Artes Alteradas: Normal > Base > Arcana > Alterada > Mística.",
+        "[ESQ/DIR/X] Editar   [SQ] Limpar   [L + Analógico Dir. = 12 Artes]",
+        "[L/R] Aba  [X] Ativar  [TRI] Idioma  [O] Fechar",
+        "[L/R] Aba  [SQ] Filtro  [X] Marcar  [TRI] Idioma  [O] Fechar",
+        "[L/R] Aba  [CIMA/BAIXO] Ver  [TRI] Idioma  [O] Fechar",
+        "[L/R] Aba  [ESQ/DIR/X] Editar  [SQ] Limpar  [TRI] Idioma"
+    }
+};
+
+/* Localized Tab 0 (Cheats / Extras) names & descriptions for ES/FR/DE/IT/PT */
+static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
+    { /* 0: ES (Español) */
+        {"Idioma / Language",             "Cambia el idioma del menú y parches lang/<code>/ (auto-guardado)"},
+        {"Auto-Avanzar Diálogo con Voz",  "Avanza los cuadros de texto al terminar el audio de voz"},
+#if TOA_SHOW_60FPS_FIELD_TOGGLE
+        {"60 FPS en Campo (Beta)",        "Desbloquea 60 FPS en pueblos y mapas con dt=1/60"},
+#endif
+        {"Banco de Guardado (400 Ran.)",  "Alterna 8 tarjetas virtuales (50 ranuras c/u; B1=defecto)"},
+        {"100% Botín y Robo",             "Garantiza caída de objetos y 100% de éxito al robar"},
+        {"1 Golpe KO (Enemigos 1 PV)",    "Reduce todos los enemigos vivos en batalla a 1 PV"},
+        {"Objetos IA Rápidos",            "Elimina la espera y recarga de objetos pedidos a la IA"},
+        {"Todos Equipan Tutti",           "Permite que varios personajes equipen Tutti a la vez"},
+        {"Modo Batalla Solo (Líder)",     "Combate solo con el Puesto 1; restaura el grupo al salir"},
+        {"Cambiar Grupo: Puesto 1",       "Cambia el personaje (incl. Asch) en el Puesto 1"},
+        {"Cambiar Grupo: Puesto 2",       "Cambia el personaje o Vacío en el Puesto 2"},
+        {"Cambiar Grupo: Puesto 3",       "Cambia el personaje o Vacío en el Puesto 3"},
+        {"Cambiar Grupo: Puesto 4",       "Cambia el personaje o Vacío en el Puesto 4"},
+        {"Maestría Cocina al Máximo",     "Cocinar una receta una vez la sube a 3 estrellas (30 usos)"},
+        {"Auto-Analizar Enemigos (Lente)","Desbloquea datos de Lente Mágica de los 320 enemigos"},
+        {"PV Infinitos (Todo el Grupo)",  "Mantiene los PV del grupo al máximo"},
+        {"PT Infinitos (Todo el Grupo)",  "Mantiene los PT del grupo al máximo"},
+        {"Límite Siempre al Máximo",      "Mantiene la barra de Límite llena (1000) para los 7"},
+        {"Modo Dios (9999 PV / 999 PT)",  "Sube PV y PT actuales y máximos a 9999 / 999"},
+        {"Gald Máximo (9.999.999)",       "Bloquea el Gald en 9.999.999"},
+        {"Grado Máximo (99.999,99)",      "Bloquea el Grado al máximo para la Tienda de Grado"},
+        {"Peinado de Luke",               "Alterna Normal / Pelo Largo / Pelo Corto en vivo"},
+        {"Curar Grupo Completo (PV+PT)",  "Un uso: restaura PV y PT al máximo a los 7 personajes"},
+        {"+10.000 EXP (Todo el Grupo)",   "Un uso: añade 10.000 EXP a los 7 personajes"},
+        {"+100.000 Gald",                 "Un uso: añade 100.000 Gald"},
+        {"Rellenar Geles y Objetos (x15)","Un uso: pone todos los Geles, Botellas y Hierbas en 15"},
+        {"Rellenar Ingredientes (x15)",   "Un uso: pone todos los ingredientes de cocina en 15"},
+        {"Desbloquear Todos los Núcleos", "Un uso: añade x1 de cada Núcleo de Capacidad (incl. Tutti)"},
+        {"Equipar Tutti a Todos",         "Un uso: desbloquea y equipa Tutti en los 7 personajes"},
+        {"Cámaras CF Máx. (x98 las 4)",   "Un uso: pone Carmín/Cobalto/Hierba/Luz Solar en 98"},
+        {"Nivel Cámaras CF Máx. (Artes)", "Un uso: sube al Nv.5 las 4 Cámaras CF de todas las artes"},
+        {"Desbloquear Todas las Artes",   "Un uso: desbloquea todas las artes para los 7 personajes"},
+        {"Desbloquear Todos los Títulos", "Un uso: desbloquea todos los títulos para los 7 personajes"},
+        {"Bajas Armas Malditas (+1000)",  "Un uso: suma +1000 bajas a los 7 (poder Arma Maldita)"}
+    },
+    { /* 1: FR (Français) */
+        {"Langue / Language",             "Change la langue du menu et des patchs lang/<code>/"},
+        {"Avance Auto Dialogues Vocaux",  "Passe automatiquement le texte après la fin de la voix"},
+#if TOA_SHOW_60FPS_FIELD_TOGGLE
+        {"60 FPS Exploration (Bêta)",     "Débloque 60 FPS en ville et sur carte avec dt=1/60"},
+#endif
+        {"Banque Sauvegarde (400 Empl.)", "Alterne 8 cartes mémoire virtuelles (50 empl. chacune)"},
+        {"100% Butin & Vol",              "Garantit les objets ennemis et 100% de réussite au vol"},
+        {"KO en 1 Coup (Ennemis 1 PV)",   "Réduit tous les ennemis en combat à 1 PV"},
+        {"Objets IA Instantanés",        "Supprime le délai et temps de recharge des objets IA"},
+        {"Tutti Équipable par Tous",      "Permet à plusieurs alliés d'équiper Tutti en même temps"},
+        {"Combat Solo (Chef Uniquement)", "Combats en solo avec Empl. 1 ; rétablit le groupe après"},
+        {"Groupe : Emplacement 1 (Chef)", "Change le personnage (incl. Asch) en Emplacement 1"},
+        {"Groupe : Emplacement 2",        "Change le personnage ou Vide en Emplacement 2"},
+        {"Groupe : Emplacement 3",        "Change le personnage ou Vide en Emplacement 3"},
+        {"Groupe : Emplacement 4",        "Change le personnage ou Vide en Emplacement 4"},
+        {"Maîtrise Cuisine Max",          "Cuisiner une recette une fois la passe à 3 étoiles (30)"},
+        {"Auto-Analyse Ennemis (Loupe)",  "Débloque les données Loupe Magique des 320 ennemis"},
+        {"PV Infinis (Tout le Groupe)",   "Maintient les PV du groupe au maximum"},
+        {"PT Infinis (Tout le Groupe)",   "Maintient les PT du groupe au maximum"},
+        {"Overlimit Toujours Max",        "Maintient la jauge Overlimit pleine (1000) pour les 7"},
+        {"Mode Dieu (9999 PV / 999 PT)",  "Monte les PV/PT actuels et max à 9999 / 999"},
+        {"Gald Maximum (9 999 999)",      "Bloque les Galds à 9 999 999"},
+        {"Grade Maximum (99 999,99)",     "Bloque le Grade au maximum pour la Boutique Grade"},
+        {"Coiffure de Luke",              "Alterne Normal / Cheveux Longs / Cheveux Courts"},
+        {"Soin Complet Groupe (PV+PT)",   "Action : restaure tous les PV/PT des 7 personnages"},
+        {"+10 000 EXP (Tout le Groupe)",  "Action : ajoute 10 000 EXP aux 7 personnages"},
+        {"+100 000 Gald",                "Action : ajoute 100 000 Gald"},
+        {"Remplir Gels & Objets (x15)",   "Action : met tous les Gels, Fioles et Herbes à 15"},
+        {"Remplir Ingrédients (x15)",     "Action : met tous les ingrédients de cuisine à 15"},
+        {"Débloquer Tous les Noyaux C.",  "Action : ajoute x1 de chaque Noyau (incl. Tutti)"},
+        {"Équiper Tutti sur Tous",        "Action : débloque et équipe Tutti sur les 7 alliés"},
+        {"Chambres CF Max (x98 les 4)",   "Action : met Carmin/Cobalt/Herbe/Soleil à 98"},
+        {"Niveaux CF Max (Tous Artes)",   "Action : passe au Nv.5 les 4 Chambres CF de tous Artes"},
+        {"Débloquer Tous les Artes",      "Action : débloque tous les artes pour les 7 alliés"},
+        {"Débloquer Tous les Titres",     "Action : débloque tous les titres pour les 7 alliés"},
+        {"Boost Kills Armes Maud. (+1000)","Action : ajoute +1000 kills aux 7 (Armes Maudites)"}
+    },
+    { /* 2: DE (Deutsch) */
+        {"Sprache / Language",            "Wechselt Menü- und Patch-Sprache lang/<code>/ (gespeichert)"},
+        {"Auto-Weiter bei Sprachausgabe", "Schaltet Dialogboxen nach Ende der Stimme automatisch weiter"},
+#if TOA_SHOW_60FPS_FIELD_TOGGLE
+        {"60 FPS Feld (Beta)",            "Schaltet 60 FPS in Städten & Feldern mit dt=1/60 frei"},
+#endif
+        {"Speicherbank (400 Plätze)",     "Wechselt 8 virtuelle Speicherkarten (je 50 Plätze)"},
+        {"100% Beute & Stehlen",          "Garantiert Gegner-Drops & 100% Stehl-Erfolg"},
+        {"1-Hit KO (Gegner 1 KP)",        "Setzt alle lebenden Gegner im Kampf auf 1 KP"},
+        {"Smarte KI-Items (Kein Verzug)", "Überspringt KI-Item-Wartezeit & Abklingzeit"},
+        {"Alle Können Tutti Ausrüsten",   "Erlaubt mehreren Gruppenmitgliedern Tutti gleichzeitig"},
+        {"Solo-Kampfmodus (Nur Anführer)","Kämpfe allein als Platz 1; Gruppe danach wiederhergestellt"},
+        {"Gruppe Tauschen: Platz 1",      "Wechselt Charakter (inkl. Asch) auf Kampfplatz 1"},
+        {"Gruppe Tauschen: Platz 2",      "Wechselt Charakter oder Leer auf Kampfplatz 2"},
+        {"Gruppe Tauschen: Platz 3",      "Wechselt Charakter oder Leer auf Kampfplatz 3"},
+        {"Gruppe Tauschen: Platz 4",      "Wechselt Charakter oder Leer auf Kampfplatz 4"},
+        {"Sofort Max. Koch-Meisterschaft","Einmal kochen bringt jedes Rezept auf 3 Sterne (30x)"},
+        {"Auto-Gegneranalyse (Linse)",    "Schaltet Magische Linse für alle 320 Gegner frei"},
+        {"Unendlich KP (Alle)",           "Hält KP aller Gruppenmitglieder auf Maximum"},
+        {"Unendlich TP (Alle)",           "Hält TP aller Gruppenmitglieder auf Maximum"},
+        {"Immer Max. Overlimit",          "Hält Overlimit-Leiste voll (1000) für alle 7"},
+        {"Gott-Modus (9999 KP / 999 TP)", "Setzt aktuelle & max. KP/TP auf 9999 / 999"},
+        {"Max. Gald (9.999.999)",         "Hält Gald auf 9.999.999"},
+        {"Max. Rang (99.999,99)",         "Hält Rang auf Maximum für den Rang-Shop"},
+        {"Lukes Frisur",                  "Wechselt Normal / Langhaar / Kurzhaar live"},
+        {"Volle Gruppenheilung (KP+TP)",  "Einmalig: stellt KP & TP aller 7 voll wieder her"},
+        {"+10.000 EP (Alle)",             "Einmalig: fügt allen 7 Charakteren 10.000 EP hinzu"},
+        {"+100.000 Gald",                 "Einmalig: fügt 100.000 Gald hinzu"},
+        {"Gele & Werkzeuge Auffüllen x15","Einmalig: setzt alle Gele, Flaschen & Kräuter auf 15"},
+        {"Kochzutaten Auffüllen (x15)",   "Einmalig: setzt alle Kochzutaten auf 15"},
+        {"Alle Kapazitätskerne Frei",     "Einmalig: gibt x1 von jedem Kern (inkl. Tutti)"},
+        {"Tutti für Alle Ausrüsten",      "Einmalig: schaltet Tutti für alle 7 frei & rüstet aus"},
+        {"Max. FS-Kammern (x98 Alle 4)",  "Einmalig: setzt Karmin/Kobalt/Gras/Sonne auf 98"},
+        {"Max. FS-Level (Alle Artes)",    "Einmalig: max. alle 4 FS-Kammer-Level (Lv5) auf Artes"},
+        {"Alle Artes Freischalten",       "Einmalig: schaltet alle Artes für alle 7 frei"},
+        {"Alle Titel Freischalten",       "Einmalig: schaltet alle Titel für alle 7 frei"},
+        {"Teufelswaffen-Kills (+1000)",   "Einmalig: +1000 Kills für alle 7 (Teufelswaffen-Kraft)"}
+    },
+    { /* 3: IT (Italiano) */
+        {"Lingua / Language",             "Cambia lingua menu e patch lang/<code>/ (salvata)"},
+        {"Avanzamento Auto Dialoghi",     "Avanza i dialoghi subito dopo la fine della voce"},
+#if TOA_SHOW_60FPS_FIELD_TOGGLE
+        {"60 FPS Esplorazione (Beta)",    "Sblocca 60 FPS in città e campi con dt=1/60"},
+#endif
+        {"Banco Salvataggi (400 Slot)",   "Alterna 8 memory card virtuali (50 slot ciascuna)"},
+        {"100% Drop & Furto",             "Garantisce oggetti dai nemici e 100% furto riuscito"},
+        {"KO in 1 Colpo (Nemici 1 PV)",   "Porta tutti i nemici vivi in battaglia a 1 PV"},
+        {"Oggetti IA Istantanei",        "Salta attesa e ricarica degli oggetti chiesti all'IA"},
+        {"Tutti Equipaggiano Tutti",      "Permette a più membri del gruppo di equipaggiare Tutti"},
+        {"Modalità Solo (Solo Leader)",   "Combatti solo con Slot 1; ripristina il gruppo dopo"},
+        {"Cambia Gruppo: Slot 1 (Leader)","Cambia personaggio (incl. Asch) nello Slot 1"},
+        {"Cambia Gruppo: Slot 2",         "Cambia personaggio o Vuoto nello Slot 2"},
+        {"Cambia Gruppo: Slot 3",         "Cambia personaggio o Vuoto nello Slot 3"},
+        {"Cambia Gruppo: Slot 4",         "Cambia personaggio o Vuoto nello Slot 4"},
+        {"Maestria Cucina al Massimo",    "Cucinare una ricetta una volta la porta a 3 stelle (30)"},
+        {"Auto-Analisi Nemici (Lente)",   "Sblocca dati Lente Magica per tutti i 320 nemici"},
+        {"PV Infiniti (Tutto il Gruppo)", "Mantiene i PV del gruppo al massimo"},
+        {"PT Infiniti (Tutto il Gruppo)", "Mantiene i PT del gruppo al massimo"},
+        {"Overlimit Sempre al Massimo",   "Mantiene la barra Overlimit piena (1000) per tutti e 7"},
+        {"Modalità Dio (9999 PV/999 PT)", "Porta PV e PT attuali e massimi a 9999 / 999"},
+        {"Gald Massimi (9.999.999)",      "Blocca i Gald a 9.999.999"},
+        {"Grado Massimo (99.999,99)",     "Blocca il Grado al massimo per il Negozio Grado"},
+        {"Capelli di Luke",               "Alterna Normale / Capelli Lunghi / Capelli Corti"},
+        {"Cura Completa Gruppo (PV+PT)",  "Azione: ripristina PV e PT al massimo per tutti e 7"},
+        {"+10.000 ESP (Tutto il Gruppo)", "Azione: aggiunge 10.000 ESP a tutti e 7 i personaggi"},
+        {"+100.000 Gald",                 "Azione: aggiunge 100.000 Gald"},
+        {"Riempi Gel e Strumenti (x15)",  "Azione: imposta tutti i Gel, Fiale ed Erbe a 15"},
+        {"Riempi Ingredienti (x15)",      "Azione: imposta tutti gli ingredienti di cucina a 15"},
+        {"Sblocca Tutti i Nuclei C.",     "Azione: aggiunge x1 di ogni Nucleo (incl. Tutti)"},
+        {"Equipaggia Tutti a Tutti",      "Azione: sblocca ed equipaggia Tutti su tutti e 7"},
+        {"Camere CF Max (x98 Tutte 4)",   "Azione: imposta Carminio/Cobalto/Erba/Sole a 98"},
+        {"Livelli CF Max (Tutte Arti)",   "Azione: porta a Lv.5 tutte e 4 le Camere CF sulle arti"},
+        {"Sblocca Tutte le Arti",         "Azione: sblocca tutte le arti per tutti e 7"},
+        {"Sblocca Tutti i Titoli",        "Azione: sblocca tutti i titoli per tutti e 7"},
+        {"Bonus Kills Maledette (+1000)", "Azione: aggiunge +1000 kills a tutti e 7 (Armi Maled.)"}
+    },
+    { /* 4: PT (Português) */
+        {"Idioma / Language",             "Alterna o idioma do menu e patches lang/<code>/ (salvo)"},
+        {"Auto-Avançar Diálogo com Voz",  "Avança as caixas de diálogo logo após a fala terminar"},
+#if TOA_SHOW_60FPS_FIELD_TOGGLE
+        {"60 FPS no Campo (Beta)",        "Desbloqueia 60 FPS em cidades e campos com dt=1/60"},
+#endif
+        {"Banco de Saves (400 Slots)",    "Alterna 8 memory cards virtuais (50 slots cada; B1=padrão)"},
+        {"100% Drop e Roubo",             "Garante queda de itens inimigos e 100% de roubo"},
+        {"KO em 1 Golpe (Inimigos 1 HP)", "Reduz todos os inimigos vivos em batalha para 1 HP"},
+        {"Itens IA Rápidos (Sem Atraso)", "Remove espera e recarga dos itens pedidos à IA"},
+        {"Todos Equipam Tutti",           "Permite vários personagens equiparem Tutti ao mesmo tempo"},
+        {"Modo Batalha Solo (Líder)",     "Lute solo com o Slot 1; grupo restaurado ao terminar"},
+        {"Trocar Grupo: Slot 1 (Líder)",  "Alterna qualquer personagem (incl. Asch) no Slot 1"},
+        {"Trocar Grupo: Slot 2",          "Alterna qualquer personagem ou Vazio no Slot 2"},
+        {"Trocar Grupo: Slot 3",          "Alterna qualquer personagem ou Vazio no Slot 3"},
+        {"Trocar Grupo: Slot 4",          "Alterna qualquer personagem ou Vazio no Slot 4"},
+        {"Maestria Culinária Máxima",     "Cozinhar uma receita uma vez sobe para 3 estrelas (30x)"},
+        {"Auto-Analisar Inimigos (Lente)","Desbloqueia Lente Mágica para todos os 320 inimigos"},
+        {"HP Infinito (Todo o Grupo)",    "Mantém o HP do grupo sempre no máximo"},
+        {"TP Infinito (Todo o Grupo)",    "Mantém o TP do grupo sempre no máximo"},
+        {"Overlimit Sempre Máximo",       "Mantém a barra de Overlimit cheia (1000) para os 7"},
+        {"Modo Deus (9999 HP / 999 TP)",  "Aumenta HP e TP atuais e máximos para 9999 / 999"},
+        {"Gald Máximo (9.999.999)",       "Trava o Gald em 9.999.999"},
+        {"Grade Máxima (99.999,99)",      "Trava a Grade no máximo para a Loja de Grade"},
+        {"Cabelo do Luke",                "Alterna Normal / Cabelo Longo / Cabelo Curto ao vivo"},
+        {"Curar Grupo Completo (HP+TP)",  "Ação: restaura HP e TP completos para os 7 personagens"},
+        {"+10.000 EXP (Todo o Grupo)",    "Ação: adiciona 10.000 EXP para os 7 personagens"},
+        {"+100.000 Gald",                 "Ação: adiciona 100.000 Gald"},
+        {"Encher Géis e Itens (x15)",     "Ação: define todos os Géis, Frascos e Ervas para 15"},
+        {"Encher Ingredientes (x15)",     "Ação: define todos os ingredientes de cozinha para 15"},
+        {"Desbloquear Todos Núcleos C.",  "Ação: adiciona x1 de cada Núcleo (incl. Tutti)"},
+        {"Equipar Tutti em Todos",        "Ação: desbloqueia e equipa Tutti nos 7 personagens"},
+        {"Câmaras CF Máx. (x98 Todas 4)", "Ação: define Carmim/Cobalto/Grama/Luz Solar para 98"},
+        {"Níveis CF Máx. (Todas Artes)",  "Ação: coloca no Nv.5 as 4 Câmaras CF em todas artes"},
+        {"Desbloquear Todas as Artes",    "Ação: desbloqueia todas as artes para os 7 personagens"},
+        {"Desbloquear Todos os Títulos",  "Ação: desbloqueia todos os títulos para os 7 personagens"},
+        {"Abates Armas Malditas (+1000)", "Ação: soma +1000 abates aos 7 (poder Arma Maldita)"}
+    }
+};
+
+static const char *ovl_cheat_name(int idx)
+{
+#if TOA_OVERLAY_I18N
+    int l = toa_lang_get();
+    if (l >= 1 && l <= 5 && idx >= 0 && idx < NUM_CHEAT_ITEMS)
+        return s_cheat_i18n[l - 1][idx][0];
+#endif
+    return s_cheat_items[idx].name;
+}
+
+static const char *ovl_cheat_desc(int idx)
+{
+#if TOA_OVERLAY_I18N
+    int l = toa_lang_get();
+    if (l >= 1 && l <= 5 && idx >= 0 && idx < NUM_CHEAT_ITEMS)
+        return s_cheat_i18n[l - 1][idx][1];
+#endif
+    return s_cheat_items[idx].desc;
+}
+
+static const OvlI18n *ovl_tr(void)
+{
+#if TOA_OVERLAY_I18N
+    int l = toa_lang_get();
+    if (l >= 0 && l < 6) return &s_i18n[l];
+#endif
+    return &s_i18n[0];
 }
 
 static void draw_rect(float x, float y, float w, float h, uint32_t rgba)
@@ -1300,14 +1814,13 @@ static void draw_text(float x, float y, float sc, uint32_t rgba, const char *s)
     float y0 = OVL_NDC_Y(y);
     float y1 = OVL_NDC_Y(y + ch);
 
-    for (const char *p = s; *p; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c < 32 || c > 126) c = '?';
-        int idx = c - 32;
+    const char *p = s;
+    while (*p) {
+        int idx = decode_utf8_glyph(&p);
         float u0 = (float)((idx & 15) * 8) / 128.0f;
-        float v0 = (float)((idx >> 4) * 8) / 64.0f;
+        float v0 = (float)((idx >> 4) * 8) / 128.0f;
         float u1 = u0 + 7.0f / 128.0f;
-        float v1 = v0 + 8.0f / 64.0f;
+        float v1 = v0 + 8.0f / 128.0f;
         float x0 = OVL_NDC_X(cx), x1 = OVL_NDC_X(cx + cw);
 
         buf[nv++] = (GxvVert){x0, y0, 0.5f, 1.0f, rgba, u0, v0, 1.0f};
@@ -1325,7 +1838,7 @@ static void draw_text(float x, float y, float sc, uint32_t rgba, const char *s)
 static void draw_text_fit(float x, float y, float sc, float max_x, uint32_t rgba, const char *s)
 {
     if (!s || !*s) return;
-    size_t len = strlen(s);
+    size_t len = utf8_glyph_count(s);
     float w = ((float)(len > 0 ? len - 1 : 0) * 6.5f + 7.0f) * sc;
     float avail = max_x - x;
     if (avail > 8.0f && w > avail) sc *= (avail / w);
@@ -1353,32 +1866,36 @@ void toa_overlay_draw(void)
     draw_border(36, 22, 568, 404, 2.0f, C_BORDER);
 
     /* Header bar + Tabs */
+    const OvlI18n *tr = ovl_tr();
     draw_rect(38, 24, 564, 34, C_HDR);
 #ifdef TOA_TRACKERS_ONLY
     if (s_tab != 1 && s_tab != 2) s_tab = 1;
-    draw_rect(44,  28, 130, 26, s_tab == 1 ? C_SEL_BG : OVL_RGBA(18, 28, 48, 180));
-    draw_rect(182, 28, 150, 26, s_tab == 2 ? C_SEL_BG : OVL_RGBA(18, 28, 48, 180));
-    draw_text(62,  36, 1.15f, s_tab == 1 ? C_GOLD : C_MUTED, "SIDEQUESTS");
-    draw_text(198, 36, 1.15f, s_tab == 2 ? C_GOLD : C_MUTED, "DEVIL ARMS");
+    draw_rect(44,  28, 136, 26, s_tab == 1 ? C_SEL_BG : OVL_RGBA(18, 28, 48, 180));
+    draw_rect(188, 28, 152, 26, s_tab == 2 ? C_SEL_BG : OVL_RGBA(18, 28, 48, 180));
+    draw_text_fit(54,  36, 1.15f, 174.0f, s_tab == 1 ? C_GOLD : C_MUTED, tr->tab_sq_rel);
+    draw_text_fit(198, 36, 1.15f, 334.0f, s_tab == 2 ? C_GOLD : C_MUTED, tr->tab_da_rel);
 #else
     draw_rect(44,  28,  94, 26, s_tab == 0 ? C_SEL_BG : OVL_RGBA(18, 28, 48, 180));
     draw_rect(144, 28,  94, 26, s_tab == 1 ? C_SEL_BG : OVL_RGBA(18, 28, 48, 180));
     draw_rect(244, 28, 108, 26, s_tab == 2 ? C_SEL_BG : OVL_RGBA(18, 28, 48, 180));
     draw_rect(358, 28,  94, 26, s_tab == 3 ? C_SEL_BG : OVL_RGBA(18, 28, 48, 180));
-    draw_text(58,  36, 1.15f, s_tab == 0 ? C_GOLD : C_MUTED, "CHEATS");
-    draw_text(158, 36, 1.15f, s_tab == 1 ? C_GOLD : C_MUTED, "QUESTS");
-    draw_text(256, 36, 1.15f, s_tab == 2 ? C_GOLD : C_MUTED, "CATALYST");
-    draw_text(372, 36, 1.15f, s_tab == 3 ? C_GOLD : C_MUTED, "COMBAT");
+    draw_text_fit(50,  36, 1.12f, 134.0f, s_tab == 0 ? C_GOLD : C_MUTED, tr->tab_cheats);
+    draw_text_fit(150, 36, 1.12f, 234.0f, s_tab == 1 ? C_GOLD : C_MUTED, tr->tab_quests);
+    draw_text_fit(250, 36, 1.12f, 348.0f, s_tab == 2 ? C_GOLD : C_MUTED, tr->tab_catalyst);
+    draw_text_fit(364, 36, 1.12f, 448.0f, s_tab == 3 ? C_GOLD : C_MUTED, tr->tab_combat);
 #endif
 
-    /* Live RAM Status in top-right */
+    /* Active language + Live RAM Status in top-right */
+    char ltag[16];
+    snprintf(ltag, sizeof(ltag), "[%s]", toa_lang_tag());
+    draw_text(462, 36, 1.08f, C_GOLD, ltag);
     char info[64];
     if (game_ram_ready()) {
         uint32_t lv = gb(ADDR_CHAR_BASE + OFF_LVL);
         snprintf(info, sizeof(info), "LV:%u", lv);
-        draw_text(496, 36, 1.10f, C_TEAL, info);
+        draw_text(508, 36, 1.08f, C_TEAL, info);
     } else {
-        draw_text(492, 36, 1.05f, C_MUTED, "TITLE");
+        draw_text_fit(506, 36, 1.02f, 594.0f, C_MUTED, tr->title_lbl);
     }
 
     if (s_tab == 0) {
@@ -1390,11 +1907,15 @@ void toa_overlay_draw(void)
             const CheatItem *it = &s_cheat_items[i];
             int sel = (i == s_cheat_cur);
             if (sel) draw_rect(44, y - 3, 552, 21, C_SEL_BG);
-            draw_text_fit(52, y, 1.25f, 502.0f, sel ? C_GOLD : C_WHITE, it->name);
+            draw_text_fit(52, y, 1.25f, 502.0f, sel ? C_GOLD : C_WHITE, ovl_cheat_name(i));
 
             if (it->flag) {
                 int on = (s_cheats.flags & it->flag) != 0u;
                 draw_text(516, y, 1.25f, on ? C_GREEN : C_MUTED, on ? "[ON ]" : "[OFF]");
+            } else if (it->action == ACT_LANGUAGE) {
+                char lb[16];
+                snprintf(lb, sizeof(lb), "[ %s ]", toa_lang_tag());
+                draw_text(508, y, 1.25f, C_GOLD, lb);
             } else if (it->action == ACT_AUTO_ADV) {
                 int on = ((s_cheats.flags & CHEAT_NO_AUTO_ADV) == 0u);
                 draw_text(516, y, 1.25f, on ? C_GREEN : C_MUTED, on ? "[ON ]" : "[OFF]");
@@ -1425,7 +1946,7 @@ void toa_overlay_draw(void)
         /* Detail box */
         draw_rect(44, 340, 552, 46, C_HDR);
         draw_border(44, 340, 552, 46, 1.0f, C_TEAL);
-        draw_text_fit(54, 350, 1.2f, 590.0f, C_WHITE, s_cheat_items[s_cheat_cur].desc);
+        draw_text_fit(54, 350, 1.2f, 590.0f, C_WHITE, ovl_cheat_desc(s_cheat_cur));
         if (s_toast_ttl > 0 && s_toast[0]) {
             draw_text_fit(54, 368, 1.2f, 590.0f, C_GREEN, s_toast);
         }
@@ -1436,10 +1957,10 @@ void toa_overlay_draw(void)
         int done_tot = 0;
         for (int i = 0; i < NUM_QUESTS; i++) if ((s_sq_done >> i) & 1ull) done_tot++;
 
-        static const char *fnames[5] = {"ALL", "TODO", "ACT 1", "ACT 2", "ACT 3"};
-        char hdr[64];
-        snprintf(hdr, sizeof(hdr), "FILTER: %s (%d)    COMPLETED: %d/%d", fnames[s_sq_filter], cnt, done_tot, NUM_QUESTS);
-        draw_text(48, 66, 1.15f, C_TEAL, hdr);
+        const char *fnames[5] = {tr->flt_all, tr->flt_todo, tr->flt_a1, tr->flt_a2, tr->flt_a3};
+        char hdr[96];
+        snprintf(hdr, sizeof(hdr), "%s: %s (%d)    %s: %d/%d", tr->flt_hdr, fnames[s_sq_filter], cnt, tr->done_hdr, done_tot, NUM_QUESTS);
+        draw_text_fit(48, 66, 1.15f, 592.0f, C_TEAL, hdr);
 
         float y = 86.0f;
         int vis = 11;
@@ -1454,12 +1975,12 @@ void toa_overlay_draw(void)
             char line[64];
             snprintf(line, sizeof(line), "[%c] A%u %s", done ? (is_auto ? 'A' : 'X') : ' ', q->act, q->title);
             draw_text_fit(50, y, 1.18f, 510.0f, done ? C_GREEN : (sel ? C_GOLD : C_WHITE), line);
-            if (q->missable && !done)      draw_text(516, y, 1.1f, C_RED, "MISSABLE");
+            if (q->missable && !done)      draw_text_fit(516, y, 1.08f, 592.0f, C_RED, tr->missable);
             else if (q->auto_addr && !done) draw_text(544, y, 1.1f, C_TEAL, "AUTO");
             y += 21.0f;
         }
         if (cnt == 0) {
-            draw_text_fit(180, 180, 1.3f, 590.0f, C_GREEN, "All quests in this filter completed!");
+            draw_text_fit(140, 180, 1.25f, 590.0f, C_GREEN, tr->all_done);
         }
 
         /* Bottom Detail Box */
@@ -1467,10 +1988,10 @@ void toa_overlay_draw(void)
         draw_border(44, 322, 552, 66, 1.0f, C_TEAL);
         if (cnt > 0 && s_sq_cur < cnt) {
             const Sidequest *q = &s_quests[list[s_sq_cur]];
-            char b1[80], b2[80], b3[80];
-            snprintf(b1, sizeof(b1), "WHEN:   %s", q->window);
-            snprintf(b2, sizeof(b2), "WHERE:  %s", q->loc);
-            snprintf(b3, sizeof(b3), "REWARD: %s", q->reward);
+            char b1[96], b2[96], b3[96];
+            snprintf(b1, sizeof(b1), "%s: %s", tr->when_lbl, q->window);
+            snprintf(b2, sizeof(b2), "%s: %s", tr->where_lbl, q->loc);
+            snprintf(b3, sizeof(b3), "%s: %s", tr->reward_lbl, q->reward);
             draw_text_fit(52, 330, 1.1f, 590.0f, C_GOLD,  b1);
             draw_text_fit(52, 348, 1.1f, 590.0f, C_WHITE, b2);
             draw_text_fit(52, 366, 1.1f, 590.0f, C_TEAL,  b3);
@@ -1490,17 +2011,17 @@ void toa_overlay_draw(void)
             }
         }
 
-        char st_hdr[80];
+        char st_hdr[96];
         if (!ready) {
-            draw_text(48, 68, 1.2f, C_MUTED, "Load a save file to inspect live Catalyst Weapon stats.");
+            draw_text_fit(48, 68, 1.2f, 592.0f, C_MUTED, tr->load_save_cat);
         } else {
-            snprintf(st_hdr, sizeof(st_hdr), "STATUS: %s    OWNED: %d/6    TOTAL KILLS: %u",
-                     awakened ? "AWAKENED" : "SEALED  ", owned_cnt, total_kills);
-            draw_text(48, 68, 1.15f, awakened ? C_GREEN : C_GOLD, st_hdr);
+            snprintf(st_hdr, sizeof(st_hdr), "%s: %s   %s: %d/6   %s: %u",
+                     tr->status_lbl, awakened ? tr->awakened : tr->sealed, tr->owned_lbl, owned_cnt, tr->kills_lbl, total_kills);
+            draw_text_fit(48, 68, 1.15f, 592.0f, awakened ? C_GREEN : C_GOLD, st_hdr);
         }
 
         /* Table header */
-        draw_text(50,  94, 1.1f, C_TEAL, "OWN  CHAR     WEAPON           KILLS    ATK BONUS   CAP (9999)");
+        draw_text_fit(50, 94, 1.1f, 592.0f, C_TEAL, tr->cat_tbl_hdr);
         draw_rect(46, 108, 548, 1.0f, C_BORDER);
 
         float y = 118.0f;
@@ -1544,11 +2065,11 @@ void toa_overlay_draw(void)
             uint32_t eff_p = patk + bonus; if (eff_p > 9999u) eff_p = 9999u;
             uint32_t eff_f = fatk + bonus; if (eff_f > 9999u) eff_f = 9999u;
             char d1[96], d2[96], d3[96];
-            snprintf(d1, sizeof(d1), "%s (%s)  |  KILLS: %u  |  CATALYST BONUS: +%u",
-                     sc->owner, sc->weapon, kills, bonus);
-            snprintf(d2, sizeof(d2), "BASE P.ATK: %4u -> AWAKENED: %4u   |   BASE F.ATK: %4u -> %4u",
-                     patk, eff_p, fatk, eff_f);
-            snprintf(d3, sizeof(d3), "LOCATION: %s", sc->loc);
+            snprintf(d1, sizeof(d1), "%s (%s)  |  %s: %u  |  %s: +%u",
+                     sc->owner, sc->weapon, tr->kills_lbl, kills, tr->cat_bonus_lbl, bonus);
+            snprintf(d2, sizeof(d2), "%s: %4u -> %s: %4u   |   %s: %4u -> %4u",
+                     tr->cat_base_patk, patk, tr->awakened, eff_p, tr->cat_base_fatk, fatk, eff_f);
+            snprintf(d3, sizeof(d3), "%s: %s", tr->loc_lbl, sc->loc);
             draw_text_fit(52, 326, 1.12f, 590.0f, C_GOLD,  d1);
             draw_text_fit(52, 346, 1.12f, 590.0f, awakened ? C_GREEN : C_WHITE, d2);
             draw_text_fit(52, 366, 1.10f, 590.0f, C_TEAL,  d3);
@@ -1573,13 +2094,13 @@ void toa_overlay_draw(void)
             int sel = (r == s_cbt_cur);
             if (sel) draw_rect(44, y - 3, 552, 22, C_SEL_BG);
             if (r == 0) {
-                draw_text(52, y, 1.18f, sel ? C_GOLD : C_WHITE, "L-Hold Arte Set B (8-Arte Mode)");
+                draw_text_fit(52, y, 1.18f, 496.0f, sel ? C_GOLD : C_WHITE, tr->cbt_setb);
                 draw_text(512, y, 1.18f, s_combat.set_b_en ? C_GREEN : C_MUTED, s_combat.set_b_en ? "[ON ]" : "[OFF]");
             } else if (r == 1) {
-                draw_text(52, y, 1.18f, sel ? C_GOLD : C_WHITE, "Altered Arte Unlock Rule");
+                draw_text_fit(52, y, 1.18f, 496.0f, sel ? C_GOLD : C_WHITE, tr->cbt_fof);
                 draw_text(504, y, 1.18f, s_combat.fof_free ? C_GOLD : C_TEAL, s_combat.fof_free ? "[FREE]" : "[50+ ]");
             } else if (r == 2) {
-                draw_text(52, y, 1.18f, sel ? C_GOLD : C_WHITE, "Party AI Enhancement (No Idle)");
+                draw_text_fit(52, y, 1.18f, 496.0f, sel ? C_GOLD : C_WHITE, tr->cbt_ai);
                 const char *mlbl = (s_combat.ai_mode == 0) ? "[OFF ]" :
                                    (s_combat.ai_mode == 1) ? "[ACTV]" : "[AGGR]";
                 uint32_t mcol = (s_combat.ai_mode == 0) ? C_MUTED :
@@ -1587,13 +2108,13 @@ void toa_overlay_draw(void)
                 draw_text(504, y, 1.18f, mcol, mlbl);
             } else if (r == 3) {
                 char ch_row[64], st_row[40];
-                snprintf(ch_row, sizeof(ch_row), "Character:   < %s >", s_char_names[s_cbt_char]);
-                draw_text(52, y, 1.18f, sel ? C_GOLD : C_TEAL, ch_row);
+                snprintf(ch_row, sizeof(ch_row), "%s:   < %s >", tr->cbt_char_lbl, s_char_names[s_cbt_char]);
+                draw_text_fit(52, y, 1.18f, 348.0f, sel ? C_GOLD : C_TEAL, ch_row);
                 if (ready) {
-                    snprintf(st_row, sizeof(st_row), "MAX USES:%u %s", max_uses, fof_ok ? "[ALT OK]" : "[NEED 50]");
-                    draw_text(356, y + 1, 1.08f, fof_ok ? C_GREEN : C_RED, st_row);
+                    snprintf(st_row, sizeof(st_row), "%s:%u %s", tr->cbt_uses_lbl, max_uses, fof_ok ? "[ALT OK]" : "[50+]");
+                    draw_text_fit(356, y + 1, 1.08f, 590.0f, fof_ok ? C_GREEN : C_RED, st_row);
                 } else {
-                    draw_text(412, y + 1, 1.08f, C_MUTED, "[LOAD SAVE]");
+                    draw_text_fit(412, y + 1, 1.08f, 590.0f, C_MUTED, tr->cbt_load_save);
                 }
             } else if (r >= 4 && r <= 7) {
                 int slot = r - 4;
@@ -1606,7 +2127,7 @@ void toa_overlay_draw(void)
                 draw_text_fit(244, y, 1.15f, 524.0f, id == 0 ? C_MUTED : (ad && ad->is_fof ? C_GOLD : C_TEAL), val);
                 if (ad && ad->is_fof) draw_text(530, y + 1, 1.08f, C_GOLD, "[ALT]");
             } else {
-                draw_text(52, y, 1.18f, sel ? C_GOLD : C_GREEN, "Auto-Fill Top 4 Altered Artes");
+                draw_text_fit(52, y, 1.18f, 496.0f, sel ? C_GOLD : C_GREEN, tr->cbt_autofill);
                 draw_text(512, y, 1.18f, C_TEAL, "[RUN]");
             }
             y += 26.0f;
@@ -1615,27 +2136,21 @@ void toa_overlay_draw(void)
         /* Bottom Detail Box */
         draw_rect(44, 308, 552, 80, C_HDR);
         draw_border(44, 308, 552, 80, 1.0f, C_TEAL);
-        draw_text_fit(52, 316, 1.08f, 590.0f, C_GOLD,
-                      "HOLD L + O/DIR IN BATTLE FOR SET B (AUTO-RESTORES SET A ON RELEASE)");
-        draw_text_fit(52, 336, 1.08f, 590.0f, C_WHITE,
-                      "Altered Artes chain: Normal > Base > Arcane > Altered > Mystic.");
+        draw_text_fit(52, 316, 1.08f, 590.0f, C_GOLD, tr->cbt_tip1);
+        draw_text_fit(52, 336, 1.08f, 590.0f, C_WHITE, tr->cbt_tip2);
         if (s_toast_ttl > 0 && s_toast[0]) {
             draw_text_fit(52, 358, 1.15f, 590.0f, C_GREEN, s_toast);
         } else {
-            draw_text_fit(52, 358, 1.08f, 590.0f, C_TEAL,
-                          "[L/R/X] Edit Slot   [SQ] Clear   [L-Hold + R-Stick = 12 Artes]");
+            draw_text_fit(52, 358, 1.08f, 590.0f, C_TEAL, tr->cbt_tip3);
         }
     }
 
     /* Footer controls */
     draw_text_fit(46, 400, 1.1f, 596.0f, C_MUTED,
-        s_tab == 0
-        ? "[L/R] Tab   [UP/DN] Select   [X] Toggle/Run   [O / SEL+L] Close"
-        : s_tab == 1
-        ? "[L/R] Tab   [SQ] Filter   [X] Check Off   [O / SEL+L] Close"
-        : s_tab == 2
-        ? "[L/R] Tab   [UP/DN] Inspect Weapon   [O / SEL+L] Close"
-        : "[L/R] Tab   [LEFT/RIGHT/X] Edit   [SQ] Clear   [O / SEL+L] Close");
+        s_tab == 0 ? tr->ftr_t0
+        : s_tab == 1 ? tr->ftr_t1
+        : s_tab == 2 ? tr->ftr_t2
+        : tr->ftr_t3);
 }
 
 /* --------------------------------------------------------------------------
@@ -1655,6 +2170,8 @@ extern void __real_fn_002e4c90(R5900Ctx *c);
 extern void __real_ov1_fn_0067e650(R5900Ctx *c);
 extern void __real_ov1_fn_0064f3c0(R5900Ctx *c);
 extern void __real_ov1_fn_0064cbf0(R5900Ctx *c);
+extern void __real_ov1_fn_0067bc70(R5900Ctx *c);
+extern void __real_fn_00371100(R5900Ctx *c);
 void __wrap_ov1_fn_00662f60(R5900Ctx *c) { __real_ov1_fn_00662f60(c); }
 void __wrap_ov1_fn_00663030(R5900Ctx *c) { __real_ov1_fn_00663030(c); }
 void __wrap_ov1_fn_0069b310(R5900Ctx *c) { __real_ov1_fn_0069b310(c); }
@@ -1663,6 +2180,8 @@ void __wrap_fn_002e4c90(R5900Ctx *c)     { __real_fn_002e4c90(c); }
 void __wrap_ov1_fn_0067e650(R5900Ctx *c) { __real_ov1_fn_0067e650(c); }
 void __wrap_ov1_fn_0064f3c0(R5900Ctx *c) { __real_ov1_fn_0064f3c0(c); }
 void __wrap_ov1_fn_0064cbf0(R5900Ctx *c) { __real_ov1_fn_0064cbf0(c); }
+void __wrap_ov1_fn_0067bc70(R5900Ctx *c) { __real_ov1_fn_0067bc70(c); }
+void __wrap_fn_00371100(R5900Ctx *c)     { __real_fn_00371100(c); }
 #else
 extern void __real_ov1_fn_00662f60(R5900Ctx *c);
 extern void __real_ov1_fn_00663030(R5900Ctx *c);
@@ -1922,6 +2441,71 @@ void __wrap_ov1_fn_0064cbf0(R5900Ctx *c)
 {
     __real_ov1_fn_0064cbf0(c);
     restore_solo_party();
+}
+
+#ifndef TOA_SMART_ITEMS_HOOK
+#define TOA_SMART_ITEMS_HOOK 1
+#endif
+
+extern void __real_ov1_fn_0067bc70(R5900Ctx *c);
+
+/* Smart AI Items (No Delay): skips the 180-frame (3s) AI item request countdown
+ * and global battle item cooldown (bmgr+8792) without touching Item Thrower or
+ * in-game Strategy -> Items settings. */
+void __wrap_ov1_fn_0067bc70(R5900Ctx *c)
+{
+#if TOA_SMART_ITEMS_HOOK
+    if (!s_loaded) load_state();
+    if ((s_cheats.flags & CHEAT_SMART_ITEMS) && hle_ram) {
+        uint32_t s4 = (uint32_t)c->r[4].d[0];
+        uint32_t gp = (uint32_t)c->r[28].d[0];
+        if (gp >= 0x00100000u && gp < HLE_RAM_SIZE) {
+            uint32_t bmgr = gw(gp - 19984u);
+            if (bmgr >= 0x00100000u && bmgr < HLE_RAM_SIZE - 8796u) {
+                if (gw(bmgr + 8792u) != 0u) sw_(bmgr + 8792u, 0u);
+            }
+        }
+        if (s4 >= 0x00100000u && s4 < HLE_RAM_SIZE - 24u) {
+            if (gw(s4 + 8u) > 1u) sw_(s4 + 8u, 1u);
+            if (gw(s4 + 12u) > 15u) sw_(s4 + 12u, 15u);
+        }
+        __real_ov1_fn_0067bc70(c);
+        if (s4 >= 0x00100000u && s4 < HLE_RAM_SIZE - 24u) {
+            if (gw(s4 + 8u) > 1u) sw_(s4 + 8u, 1u);
+            if (gw(s4 + 12u) > 15u) sw_(s4 + 12u, 15u);
+        }
+        return;
+    }
+#endif
+    __real_ov1_fn_0067bc70(c);
+}
+
+#ifndef TOA_MULTI_TUTTI_HOOK
+#define TOA_MULTI_TUTTI_HOOK 1
+#endif
+
+extern void __real_fn_00371100(R5900Ctx *c);
+
+/* Everyone Can Equip Tutti: fn_00371100 checks if another party member already
+ * has the selected C.Core equipped (returns 1 to block). When enabled and the
+ * selected core is Tutti (ID 121 / 0x79), return 0 so anyone can equip it. */
+void __wrap_fn_00371100(R5900Ctx *c)
+{
+#if TOA_MULTI_TUTTI_HOOK
+    if (!s_loaded) load_state();
+    if ((s_cheats.flags & CHEAT_MULTI_TUTTI) && hle_ram) {
+        uint32_t a0 = (uint32_t)c->r[4].d[0];
+        uint32_t a1 = (uint32_t)c->r[5].d[0];
+        if (a0 >= 0x00100000u && a0 < HLE_RAM_SIZE - 0x200u) {
+            uint32_t idx = gw(a0 + 168u) + a1;
+            if (idx < 64u && gw(a0 + (idx << 2) + 180u) == TUTTI_CORE_ID) {
+                c->r[2].d[0] = 0;
+                return;
+            }
+        }
+    }
+#endif
+    __real_fn_00371100(c);
 }
 #endif /* TOA_TRACKERS_ONLY */
 #endif /* TOA_NO_OVERLAY */

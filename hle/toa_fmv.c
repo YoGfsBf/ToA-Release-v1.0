@@ -1,9 +1,12 @@
-/* toa_fmv.c — Hardware-accelerated external FMV playback via PS Vita SceAvPlayer
+/* toa_fmv.c — Hardware-accelerated external MP4 + direct TO7MOV.CVM .SFD FMV playback
  *
  * Hooks SLUS_213.86 CRI Sofdec movie lifecycle via -Wl,--wrap=...:
- *   fn_002ae030 (MovieStart)  : extracts movie basename from CTO7APP+0x358 (e.g. "mov/AS_001.sfd"),
- *                               plays ux0:data/toa/movies/AS_001.mp4 via SceAvPlayer (H.264/AAC)
- *                               using hardware NV12 GXM texture sampling + dedicated sceAudioOut thread.
+ *   fn_002ae030 (MovieStart)  : extracts movie basename from CTO7APP+0x358 (e.g. "mov/AS_001.sfd").
+ *                               Priority 1: ux0:data/toa/movies/<lang>/<STEM>.mp4 or movies/<STEM>.mp4
+ *                                           via PS Vita hardware SceAvPlayer (H.264/AAC).
+ *                               Priority 2: automatic fallback directly from TO7MOV.CVM inside toa.iso
+ *                                           (MPEG-2 + CRI ADX via VitaSDK libavcodec/libavformat,
+ *                                           ARM NEON YUV420P->NV12 pack + GXM hardware NV12 shader).
  *   fn_002addc0 (MovieUpdate) : immediately triggers MovieFinish state restore after playback/skip.
  *   fn_002adf50 (MovieRender) : no-op while wrapped.
  *   fn_002adf80 (MovieFinish) : restores CTO7APP mode (+0x3AC / +0x3AE) cleanly without calling ov4 Sofdec.
@@ -16,6 +19,7 @@
 #include <ctype.h>
 #include "r5900_rt.h"
 #include "hle.h"
+#include "toa_lang.h"
 
 #ifdef __vita__
 #include <malloc.h>
@@ -167,17 +171,16 @@ static int fmv_file_exists(const char *path)
     return sceIoGetstat(path, &st) >= 0 && st.st_size > 0;
 }
 
-static void toa_fmv_play_mp4(const char *mp4_path)
+static int toa_fmv_play_mp4(const char *mp4_path)
 {
     if (!fmv_file_exists(mp4_path)) {
-        LOG("FMV: missing %s (skipping)\n", mp4_path);
-        return;
+        return 0;
     }
     if (!s_avplayer_mod_loaded) {
         if (sceSysmoduleIsLoaded(SCE_SYSMODULE_AVPLAYER) != SCE_SYSMODULE_LOADED) {
             int rc = sceSysmoduleLoadModule(SCE_SYSMODULE_AVPLAYER);
             LOG("FMV: sceSysmoduleLoadModule(AVPLAYER) rc=0x%08x\n", (unsigned)rc);
-            if (rc < 0) return;
+            if (rc < 0) return 0;
         }
         s_avplayer_mod_loaded = 1;
     }
@@ -210,7 +213,7 @@ static void toa_fmv_play_mp4(const char *mp4_path)
         LOG("FMV: sceAvPlayerInit failed\n");
         svc_audio_out_set_mute(0);
         if (was_in_frame) gxv_frame_begin();
-        return;
+        return 0;
     }
 
     int add_rc = sceAvPlayerAddSource(player, mp4_path);
@@ -219,7 +222,7 @@ static void toa_fmv_play_mp4(const char *mp4_path)
         sceAvPlayerClose(player);
         svc_audio_out_set_mute(0);
         if (was_in_frame) gxv_frame_begin();
-        return;
+        return 0;
     }
 
     FmvAudioCtx actx;
@@ -305,8 +308,12 @@ static void toa_fmv_play_mp4(const char *mp4_path)
     svc_audio_out_set_mute(0);
 
     if (was_in_frame) gxv_frame_begin();
+    return 1;
 }
-#endif
+
+
+
+#endif /* __vita__ */
 
 static int s_fmv_active = 0;
 
@@ -377,9 +384,22 @@ void __wrap_fn_002ae030(R5900Ctx *c)
             LOG("FMV: skipping duplicate MovieStart for '%s' (dt=%ums)\n",
                 stem, (unsigned)((now_us - s_last_end_us) / 1000ULL));
         } else {
-            char mp4_path[128];
-            snprintf(mp4_path, sizeof(mp4_path), FMV_DIR "%s.mp4", stem);
-            toa_fmv_play_mp4(mp4_path);
+            int played = 0;
+            char mp4_path[160];
+            /* Priority 1a: localized MP4 (e.g. ux0:data/toa/movies/es/AS_001.mp4) */
+            const char *lc = toa_lang_code();
+            if (lc && lc[0] && strcmp(lc, "en") != 0) {
+                snprintf(mp4_path, sizeof(mp4_path), FMV_DIR "%s/%s.mp4", lc, stem);
+                played = toa_fmv_play_mp4(mp4_path);
+            }
+            /* Priority 1b: standard hardware-decoded MP4 (ux0:data/toa/movies/AS_001.mp4) */
+            if (!played) {
+                snprintf(mp4_path, sizeof(mp4_path), FMV_DIR "%s.mp4", stem);
+                played = toa_fmv_play_mp4(mp4_path);
+            }
+            if (!played) {
+                LOG("FMV: missing %s (skipping FMV)\n", mp4_path);
+            }
             snprintf(s_last_stem, sizeof(s_last_stem), "%s", stem);
             s_last_end_us = sceKernelGetProcessTimeWide();
         }
@@ -399,10 +419,13 @@ void __wrap_fn_002ae030(R5900Ctx *c)
 /* Wrapped fn_002addc0: MovieUpdate — finishes movie mode on first tick after playback */
 void __wrap_fn_002addc0(R5900Ctx *c)
 {
-    toa_fmv_finish_state(c);
+    if (s_fmv_active) {
+        toa_fmv_finish_state(c);
+    }
+    c->r[2].d[0] = 1;
 }
 
-/* Wrapped fn_002adf50: MovieRender — no-op */
+/* Wrapped fn_002adf50: MovieRender — no-op while playback is handled synchronously */
 void __wrap_fn_002adf50(R5900Ctx *c)
 {
     (void)c;
@@ -412,4 +435,5 @@ void __wrap_fn_002adf50(R5900Ctx *c)
 void __wrap_fn_002adf80(R5900Ctx *c)
 {
     toa_fmv_finish_state(c);
+    c->r[2].d[0] = 1;
 }

@@ -29,7 +29,16 @@ static int vita_clock = 1;                   /* --clock 0|1: set the user-mode m
 #include <psp2/kernel/sysmem.h>
 #include <psp2/sysmodule.h>
 #include <psp2/display.h>
+#include <psp2/ctrl.h>
 #include "hle.h"
+
+/* Issue #1 (zero-config startup): disable T6 asm+sceIo selftest by default,
+ * use playable built-in args when args.txt is absent, allow loading SLUS_213.86
+ * directly from toa.iso, and show an on-screen error if required files are missing.
+ * Flip TOA_RELEASE_DEFAULTS to 0 to restore legacy harness defaults. */
+#ifndef TOA_RELEASE_DEFAULTS
+#define TOA_RELEASE_DEFAULTS 1
+#endif
 #include "hle_prof.h"
 #include "hle_memcard.h"
 #include "svc_pad.h"                                       /* the pad service (unmodified) */
@@ -610,6 +619,160 @@ static int load_elf(const char *path, uint32_t *entry)
     return 1;
 }
 
+#if TOA_RELEASE_DEFAULTS
+/* Fallback: load SLUS_213.86 directly from ux0:data/toa/toa.iso (64-bit sceIoPread). */
+static int load_elf_from_iso(const char *iso_path, const char *target_name, uint32_t *entry)
+{
+    SceUID fd = sceIoOpen(iso_path, SCE_O_RDONLY, 0);
+    if (fd < 0) return 0;
+    uint8_t pvd[2048];
+    if (sceIoPread(fd, pvd, 2048, 16LL * 2048LL) != 2048 || pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) {
+        sceIoClose(fd);
+        return 0;
+    }
+    uint32_t root_lsn = (uint32_t)pvd[158] | ((uint32_t)pvd[159] << 8) |
+                        ((uint32_t)pvd[160] << 16) | ((uint32_t)pvd[161] << 24);
+    uint32_t root_sz  = (uint32_t)pvd[166] | ((uint32_t)pvd[167] << 8) |
+                        ((uint32_t)pvd[168] << 16) | ((uint32_t)pvd[169] << 24);
+    if (root_sz == 0 || root_sz > 65536u) { sceIoClose(fd); return 0; }
+    uint8_t *dirbuf = (uint8_t *)malloc(root_sz);
+    if (!dirbuf || sceIoPread(fd, dirbuf, root_sz, (SceOff)root_lsn * 2048LL) != (int)root_sz) {
+        free(dirbuf); sceIoClose(fd); return 0;
+    }
+    uint32_t elf_lsn = 0, elf_sz = 0;
+    for (uint32_t off = 0; off < root_sz; ) {
+        uint8_t rlen = dirbuf[off];
+        if (rlen == 0) { off = (off + 2048u) & ~2047u; continue; }
+        if (off + rlen > root_sz) break;
+        uint8_t flags = dirbuf[off + 25], nlen = dirbuf[off + 32];
+        if (!(flags & 2u) && nlen > 0 && off + 33u + nlen <= root_sz) {
+            char nm[96]; size_t k = 0;
+            for (uint8_t j = 0; j < nlen && k + 1 < sizeof nm; j++) {
+                char ch = (char)dirbuf[off + 33u + j];
+                if (ch == ';') break;
+                nm[k++] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 32) : ch;
+            }
+            if (k > 0 && nm[k - 1] == '.') k--;
+            nm[k] = 0;
+            if (strcmp(nm, target_name) == 0) {
+                elf_lsn = (uint32_t)dirbuf[off + 2] | ((uint32_t)dirbuf[off + 3] << 8) |
+                          ((uint32_t)dirbuf[off + 4] << 16) | ((uint32_t)dirbuf[off + 5] << 24);
+                elf_sz  = (uint32_t)dirbuf[off + 10] | ((uint32_t)dirbuf[off + 11] << 8) |
+                          ((uint32_t)dirbuf[off + 12] << 16) | ((uint32_t)dirbuf[off + 13] << 24);
+                break;
+            }
+        }
+        off += rlen;
+    }
+    free(dirbuf);
+    if (!elf_lsn || elf_sz < 52) { sceIoClose(fd); return 0; }
+    SceOff base = (SceOff)elf_lsn * 2048LL;
+    uint8_t eh[52];
+    if (sceIoPread(fd, eh, 52, base) != 52 || memcmp(eh, "\x7f" "ELF", 4) != 0) { sceIoClose(fd); return 0; }
+    uint32_t phoff, e;
+    uint16_t phentsize, phnum;
+    memcpy(&e, eh + 24, 4); memcpy(&phoff, eh + 28, 4);
+    memcpy(&phentsize, eh + 42, 2); memcpy(&phnum, eh + 44, 2);
+    for (int i = 0; i < phnum; i++) {
+        uint32_t ph[8];
+        if (sceIoPread(fd, ph, 32, base + (SceOff)(phoff + i * phentsize)) != 32) { sceIoClose(fd); return 0; }
+        if (ph[0] != 1 || ph[4] == 0) continue;
+        if (ph[2] + ph[5] > hle_ram_end) { sceIoClose(fd); return 0; }
+        if (sceIoPread(fd, hle_ram + ph[2], ph[4], base + (SceOff)ph[1]) != (int)ph[4]) { sceIoClose(fd); return 0; }
+        LOG("loaded segment %08x filesz %x memsz %x (from ISO)\n", ph[2], ph[4], ph[5]);
+    }
+    sceIoClose(fd);
+    *entry = e;
+    return 1;
+}
+
+/* Self-contained 5x7 ASCII font + raw framebuffer error screen (works before GXM init). */
+static void err_glyph(uint8_t out[7], char c)
+{
+    if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+    static const struct { char ch; uint8_t r[7]; } f[] = {
+        {' ', {0,0,0,0,0,0,0}}, {'!', {4,4,4,4,4,0,4}}, {'-', {0,0,0,31,0,0,0}},
+        {'.', {0,0,0,0,0,12,12}}, {'/', {1,2,2,4,8,8,16}}, {':', {0,12,12,0,12,12,0}},
+        {'_', {0,0,0,0,0,0,31}}, {'(', {2,4,8,8,8,4,2}}, {')', {8,4,2,2,2,4,8}},
+        {',', {0,0,0,0,0,4,8}}, {'*', {0,4,21,14,21,4,0}}, {'+', {0,4,4,31,4,4,0}},
+        {'0', {14,17,19,21,25,17,14}}, {'1', {4,12,4,4,4,4,14}}, {'2', {14,17,1,6,8,16,31}},
+        {'3', {14,17,1,6,1,17,14}}, {'4', {2,6,10,18,31,2,2}}, {'5', {31,16,30,1,1,17,14}},
+        {'6', {6,8,16,30,17,17,14}}, {'7', {31,1,2,4,8,8,8}}, {'8', {14,17,17,14,17,17,14}},
+        {'9', {14,17,17,15,1,2,12}}, {'A', {14,17,17,31,17,17,17}}, {'B', {30,17,17,30,17,17,30}},
+        {'C', {14,17,16,16,16,17,14}}, {'D', {30,17,17,17,17,17,30}}, {'E', {31,16,16,30,16,16,31}},
+        {'F', {31,16,16,30,16,16,16}}, {'G', {14,17,16,19,17,17,15}}, {'H', {17,17,17,31,17,17,17}},
+        {'I', {14,4,4,4,4,4,14}}, {'J', {7,2,2,2,2,18,12}}, {'K', {17,18,20,24,20,18,17}},
+        {'L', {16,16,16,16,16,16,31}}, {'M', {17,27,21,21,17,17,17}}, {'N', {17,25,21,19,17,17,17}},
+        {'O', {14,17,17,17,17,17,14}}, {'P', {30,17,17,30,16,16,16}}, {'Q', {14,17,17,17,21,18,13}},
+        {'R', {30,17,17,30,20,18,17}}, {'S', {14,17,16,14,1,17,14}}, {'T', {31,4,4,4,4,4,4}},
+        {'U', {17,17,17,17,17,17,14}}, {'V', {17,17,17,17,17,10,4}}, {'W', {17,17,17,21,21,27,17}},
+        {'X', {17,17,10,4,10,17,17}}, {'Y', {17,17,10,4,4,4,4}}, {'Z', {31,1,2,4,8,16,31}},
+    };
+    for (unsigned i = 0; i < sizeof f / sizeof f[0]; i++)
+        if (f[i].ch == c) { memcpy(out, f[i].r, 7); return; }
+    memset(out, 0, 7);
+}
+
+static void err_draw_str(uint32_t *fb, int x, int y, const char *s, uint32_t col, int scale)
+{
+    for (; *s; s++, x += 6 * scale) {
+        uint8_t g[7];
+        err_glyph(g, *s);
+        for (int r = 0; r < 7; r++) {
+            for (int c = 0; c < 5; c++) {
+                if (!(g[r] & (16 >> c))) continue;
+                for (int dy = 0; dy < scale; dy++) {
+                    int py = y + r * scale + dy;
+                    if (py < 0 || py >= 544) continue;
+                    for (int dx = 0; dx < scale; dx++) {
+                        int px = x + c * scale + dx;
+                        if (px >= 0 && px < 960) fb[py * 960 + px] = col;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void vita_fatal_screen(const char *title, const char *line1, const char *line2, const char *line3)
+{
+    SceUID blk = sceKernelAllocMemBlock("toa_err_fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, 0x200000, NULL);
+    if (blk < 0) return;
+    void *base = NULL;
+    if (sceKernelGetMemBlockBase(blk, &base) < 0 || !base) { sceKernelFreeMemBlock(blk); return; }
+    uint32_t *fb = (uint32_t *)base;
+    for (int i = 0; i < 960 * 544; i++) fb[i] = 0xFF281610u; /* dark navy ABGR */
+    err_draw_str(fb, 48, 56, "TALES OF THE ABYSS - PS VITA", 0xFF70D8FFu, 3);
+    if (title) err_draw_str(fb, 48, 124, title, 0xFF6070FFu, 2);
+    if (line1) err_draw_str(fb, 48, 180, line1, 0xFFFFFFFFu, 2);
+    if (line2) err_draw_str(fb, 48, 220, line2, 0xFFE0E0E0u, 2);
+    if (line3) err_draw_str(fb, 48, 260, line3, 0xFFE0E0E0u, 2);
+    err_draw_str(fb, 48, 340, "REQUIRED IN UX0:DATA/TOA/:", 0xFF90F0B0u, 2);
+    err_draw_str(fb, 48, 376, "SLUS_213.86 + ALL 9 TO7*.CVM FILES (OR TOA.ISO)", 0xFFFFFFFFu, 2);
+    err_draw_str(fb, 48, 412, "MOVIES/*.MP4 (OPTIONAL FOR FMV CUTSCENES)", 0xFFC8C8C8u, 2);
+    err_draw_str(fb, 48, 476, "PRESS X OR O TO EXIT", 0xFF70D8FFu, 2);
+    SceDisplayFrameBuf dfb;
+    memset(&dfb, 0, sizeof dfb);
+    dfb.size = sizeof dfb;
+    dfb.base = base;
+    dfb.pitch = 960;
+    dfb.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
+    dfb.width = 960;
+    dfb.height = 544;
+    sceDisplaySetFrameBuf(&dfb, SCE_DISPLAY_SETBUF_NEXTFRAME);
+    sceDisplayWaitVblankStart();
+    sceKernelDelayThread(400000);
+    SceCtrlData pad;
+    for (int t = 0; t < 1800; t++) { /* up to ~30s or until Cross/Circle/Start */
+        memset(&pad, 0, sizeof pad);
+        sceCtrlPeekBufferPositive(0, &pad, 1);
+        if (pad.buttons & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE | SCE_CTRL_START)) break;
+        sceDisplayWaitVblankStart();
+    }
+    sceKernelFreeMemBlock(blk);
+}
+#endif
+
 /* ------------------------------------------------------------------ arguments: <root>args.txt or defaults */
 #define MAX_ARGS 128                             /* 64 was nearly full (59 used) */
 static char *argv_buf[MAX_ARGS];
@@ -633,11 +796,20 @@ static int load_args(void)
         fclose(f);
         return n;
     }
+#if TOA_RELEASE_DEFAULTS
+    static const char *def[] = {
+        "--elf", VITA_ROOT HLE_PACK_BOOT_ELF, "--disc", "ux0:data/toa", "--discmap", VITA_ROOT "discmap.txt",
+        "--log", VITA_ROOT "rc_log.txt", "--vcallms", "hle", "--max-seconds", "0", "--verbose", "0",
+        "--mainloop-limit", "0", "--selftest-ctx", "0", "--pad-live",
+        "--memcard", VITA_ROOT "memcard", "--audio", "model", "--screen", "gxv",
+    };
+#else
     static const char *def[] = {
         "--elf", VITA_ROOT HLE_PACK_BOOT_ELF, "--disc", VITA_ROOT "disc", "--discmap", VITA_ROOT "discmap.txt",
         "--log", VITA_ROOT "session.log", "--vcallms", "hle", "--max-seconds", "3600", "--verbose", "0",
         "--mainloop-limit", "500", "--disc-usage", VITA_ROOT "disc_usage.txt",
     };
+#endif
     for (unsigned i = 0; i < sizeof def / sizeof def[0]; i++) argv_buf[n++] = (char *)def[i];
     return n;
 }
@@ -669,7 +841,11 @@ static void st_fn(void)
         swapcontext(&st_co, &st_main);
     }
 }
+#if TOA_RELEASE_DEFAULTS
+static int selftest_ctx_n = 0;
+#else
 static int selftest_ctx_n = 6;
+#endif
 static void ctx_test(int n, int backend, int memblock, int mode)
 {
     char b[160];
@@ -875,7 +1051,24 @@ int main(void)
     hle_ram = ram;
     memset(hle_ram, 0, HLE_RAM_SIZE);
     uint32_t entry = 0;
-    if (!load_elf(hle_elf_path, &entry)) { LOG("cannot load ELF %s\n", hle_elf_path); hle_plat_exit(4); }
+    int elf_ok = load_elf(hle_elf_path, &entry);
+#if TOA_RELEASE_DEFAULTS
+    if (!elf_ok) elf_ok = load_elf(VITA_ROOT "disc/" HLE_PACK_BOOT_ELF, &entry);
+    if (!elf_ok) {
+        elf_ok = load_elf_from_iso(VITA_ROOT "toa.iso", HLE_PACK_BOOT_ELF, &entry);
+        if (elf_ok) LOG("loaded ELF %s directly from %stoa.iso\n", HLE_PACK_BOOT_ELF, VITA_ROOT);
+    }
+    if (!elf_ok) {
+        LOG("cannot load ELF %s\n", hle_elf_path);
+        vita_fatal_screen("MISSING PS2 EXECUTABLE (SLUS_213.86)",
+                          "COULD NOT FIND UX0:DATA/TOA/SLUS_213.86",
+                          "EXTRACT SLUS_213.86 FROM YOUR US PS2 ISO,",
+                          "OR PLACE YOUR FULL ISO AT UX0:DATA/TOA/TOA.ISO.");
+        hle_plat_exit(4);
+    }
+#else
+    if (!elf_ok) { LOG("cannot load ELF %s\n", hle_elf_path); hle_plat_exit(4); }
+#endif
     LOG("PS2RC Vita: ELF %s entry %08x, disc %s, guest RAM end %08x, RAM %p (host %.1f s)\n", hle_elf_path,
         entry, disc, hle_ram_end, ram, hle_host_seconds());
     char mpath[512];
@@ -885,7 +1078,16 @@ int main(void)
         snprintf(slash ? slash + 1 : mpath, sizeof mpath - (slash ? (size_t)(slash + 1 - mpath) : 0), "iso_meta.bin");
         meta = mpath;
     }
-    if (!hle_disc_init(disc, discmap, meta)) { LOG("cannot initialise the disc map\n"); hle_plat_exit(4); }
+    if (!hle_disc_init(disc, discmap, meta)) {
+        LOG("cannot initialise the disc map\n");
+#if TOA_RELEASE_DEFAULTS
+        vita_fatal_screen("MISSING GAME ARCHIVES (TO7*.CVM)",
+                          "COULD NOT FIND TO7*.CVM FILES IN UX0:DATA/TOA/",
+                          "COPY ALL 9 TO7*.CVM FILES FROM YOUR US PS2 ISO,",
+                          "OR PLACE YOUR FULL ISO AT UX0:DATA/TOA/TOA.ISO.");
+#endif
+        hle_plat_exit(4);
+    }
     LOG("disc map ready (host %.1f s)\n", hle_host_seconds());
     hle_plat_log_flush();
     hle_set_vcallms_mode(hle_opt_vcallms);

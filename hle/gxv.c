@@ -23,7 +23,14 @@
 #define NBUF 3   /* v1.3: triple buffering (GXV_DBG_DOUBLE_BUFFER -> 2) */
 #define MAXTEX 4096
 #define MAXFP 128
+#ifndef GXV_WAVE11_TEX_FAST
+#define GXV_WAVE11_TEX_FAST 1
+#endif
+#if GXV_WAVE11_TEX_FAST
+#define MAXDEFER 4096
+#else
 #define MAXDEFER 1024
+#endif
 #define MAXPOOL 32
 #define MAXFREE 8192
 #define MAXRT 16
@@ -726,19 +733,35 @@ static unsigned tex_stride(int fmt, unsigned w)
 static unsigned tex_row_bytes(int fmt, unsigned w) { return fmt == GXV_TEX_P8 ? w : fmt == GXV_TEX_P4 ? (w + 1) / 2 : w * 4; }
 static unsigned pal_entries(int fmt) { return fmt == GXV_TEX_P8 ? 256u : fmt == GXV_TEX_P4 ? 16u : 0u; }
 
+#ifndef GXV_WAVE12_FREE_HINT
+#define GXV_WAVE12_FREE_HINT 1
+#endif
 int gxv_tex_create_fmt(unsigned w, unsigned h, int fmt)
 {
 	if (!G.init || !w || !h || w > 4096 || h > 4096 || fmt < GXV_TEX_RGBA8 || fmt > GXV_TEX_P4) return -1;
+#if GXV_WAVE12_FREE_HINT
+	static int s_tex_hint = 1;
+	for (int k = 0; k < MAXTEX - 1; k++) {
+		int i = s_tex_hint + k;
+		if (i >= MAXTEX) i -= (MAXTEX - 1);
+		if (!G.tex[i].live) {
+			s_tex_hint = (i + 1 < MAXTEX) ? (i + 1) : 1;
+#else
 	for (int i = 1; i < MAXTEX; i++)
 		if (!G.tex[i].live) {
+#endif
 			Tex *t = &G.tex[i];
 			memset(t, 0, sizeof *t);
 			t->w = w; t->h = h; t->fmt = fmt; t->stride = tex_stride(fmt, w);
 			if (tm_alloc(t->stride * h, &t->mem) < 0) return -2;
+#if !GXV_WAVE11_TEX_FAST
 			memset(t->mem.base, 0, t->mem.size);
+#endif
 			if (fmt != GXV_TEX_RGBA8) {                  /* v1.9: black palette until gxv_tex_palette */
 				if (tm_alloc(pal_entries(fmt) * 4u, &t->pal) < 0) { tm_free(&t->mem); return -2; }
+#if !GXV_WAVE11_TEX_FAST
 				memset(t->pal.base, 0, t->pal.size);
+#endif
 			}
 			int r = sceGxmTextureInitLinear(&t->t, t->mem.base, tex_gxm_fmt(fmt), w, h, 0);
 			if (r >= 0 && fmt != GXV_TEX_RGBA8) r = sceGxmTextureSetPalette(&t->t, t->pal.base);
@@ -750,6 +773,9 @@ int gxv_tex_create_fmt(unsigned w, unsigned h, int fmt)
 			if (fmt == GXV_TEX_P4) G.st.tex_live_p4++;
 			return i;
 		}
+#if GXV_WAVE12_FREE_HINT
+	}
+#endif
 	return -4;
 }
 

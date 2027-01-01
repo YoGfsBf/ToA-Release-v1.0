@@ -97,7 +97,7 @@ void hle_sysc_top3_str(char *buf, size_t sz, uint32_t frames)
     }
 }
 
-static void sys_entry(R5900Ctx *c)
+static void sys_entry_impl(R5900Ctx *c)
 {
     int32_t n = (int32_t)c->r[3].d[0];
     hle_stat_syscalls++;
@@ -133,6 +133,28 @@ static void sys_entry(R5900Ctx *c)
         RET(r);
         return;
     }
+#ifndef TOA_WAVE15_SYSC_PRIO_FAST
+#define TOA_WAVE15_SYSC_PRIO_FAST 1
+#endif
+#if TOA_WAVE15_SYSC_PRIO_FAST
+    /* Wave 15: Fast-path ChangeThreadPriority (41/-42), called ~100x/frame in battle */
+    if (n == 41 || n == -42) {
+        if (!hle_in_intr) hle_vtime += 48;
+        uint32_t a0 = ARG(0), a1 = ARG(1);
+        if (hle_cur && (a0 == 0 || (int)a0 == hle_cur->id)) {
+            int old = hle_cur->prio;
+            int np = (int)a1 & 127;
+            hle_cur->prio = np;
+            RET(old);
+            if (n > 0 && np > old) hle_reschedule();
+            return;
+        }
+        int r = hle_change_priority((int)a0, (int)a1);
+        RET(r);
+        if (n > 0) hle_reschedule();
+        return;
+    }
+#endif
     PZ_SCOPE(syscall);
     uint32_t a0 = ARG(0), a1 = ARG(1), a2 = ARG(2), a3 = ARG(3);
     if (!hle_in_intr) hle_safe_point(c, 500);
@@ -483,6 +505,14 @@ static void sys_entry(R5900Ctx *c)
     }
     }
     c->r[2].d[0] = (uint64_t)(int64_t)r;
+}
+
+static void sys_entry(R5900Ctx *c)
+{
+    uint32_t _wk = hle_where;
+    hle_where = 0xF0000025u;
+    sys_entry_impl(c);
+    hle_where = _wk;
 }
 
 void hle_syscalls_install(void)

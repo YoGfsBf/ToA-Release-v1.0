@@ -10,8 +10,95 @@ extern void *sceDmacMemcpy(void *pDestination, const void *pSource, SceSize uiSi
 #include "gxv.h"
 #include "gxv3d.h"
 #include "gxv_shaders.h"
+#ifndef TOA_GPU_SKIN4
+#define TOA_GPU_SKIN4 1
+#endif
+#ifndef TOA_WAVE9_DMA_FAST
+#define TOA_WAVE9_DMA_FAST 1
+#endif
+#ifndef TOA_WAVE10_C1_SPIN
+#define TOA_WAVE10_C1_SPIN 1
+#endif
+#ifndef TOA_WAVE12B_P16_LUT
+#define TOA_WAVE12B_P16_LUT 1
+#endif
+#ifndef TOA_WAVE12B_SWZ_DIRECT
+#define TOA_WAVE12B_SWZ_DIRECT 1
+#endif
+#ifndef TOA_WAVE12B_PEND_1024
+#define TOA_WAVE12B_PEND_1024 1
+#endif
+#ifndef TOA_WAVE13_CLUT_FAST
+#define TOA_WAVE13_CLUT_FAST 1
+#endif
+#ifndef TOA_WAVE13_SUBPAGE_SWZ
+#define TOA_WAVE13_SUBPAGE_SWZ 0 /* Disabled: sub-page direct swizzle LUTs assume full 128-wide GS pages, garbling 64x64/32x32 HUD portraits & icons on eviction */
+#endif
+#ifndef TOA_WAVE14_DMA_FAST
+#define TOA_WAVE14_DMA_FAST 1
+#endif
+#ifndef TOA_WAVE14_C0_PROF
+#define TOA_WAVE14_C0_PROF 1
+#endif
+#ifndef TOA_WAVE17_PEND_FAST
+#define TOA_WAVE17_PEND_FAST 0 /* Dialed back while isolating battle particle square regression */
+#endif
+#ifndef TOA_WAVE17_SRC_TEX_CACHE
+#define TOA_WAVE17_SRC_TEX_CACHE 0 /* Dialed back while isolating battle particle square regression */
+#endif
+#ifndef TOA_WAVE18_DSRC_SAFE
+#define TOA_WAVE18_DSRC_SAFE 1 /* Key s_dsrc_tex by chash, disable in-place d_swap, track L1 frame ptr */
+#endif
+#ifndef TOA_WAVE18_CUTOUT_TRANS_ONLY
+#define TOA_WAVE18_CUTOUT_TRANS_ONLY 1 /* Only convert zw=1 a1=0x44 to aref=96 cutout when texture actually has alpha */
+#endif
+#ifndef TOA_WAVE19_SAFE_ZC
+#define TOA_WAVE19_SAFE_ZC 0 /* Dialed back: snapshot/bwp guard worsened texture artifacts */
+#endif
+#ifndef TOA_WAVE20_ZERO_ALPHA_CULL
+#define TOA_WAVE20_ZERO_ALPHA_CULL 1 /* Skip blended 3D draws whose VU1 fade alpha g_vu_mem[0x3fb].w == 0 (e.g. hidden Luke inside Albiore) */
+#endif
+#ifndef TOA_WAVE20_SKY_BLEND
+#define TOA_WAVE20_SKY_BLEND 1 /* Keep skybox/cloud dome (mpg=0x744) & scrolling FX (mpg=0x56c) smoothly alpha-blended & bilinear instead of hard aref=96 cutout */
+#endif
+#ifndef TOA_WAVE21_VU1_UV_MAT
+#define TOA_WAVE21_VU1_UV_MAT 1 /* Apply VU1 affine UV matrix (g_vu_mem[0x3BC..0x3BE] / [0x3C3..0x3C5]) for scrolling clouds, ocean, tornado, waterfalls & FX */
+#endif
+#ifndef TOA_WAVE21_CULL_YPAD
+#define TOA_WAVE21_CULL_YPAD 1 /* Add 24px Y guard padding to non-skinned frustum pre-cull to prevent overworld edge/hill flickering */
+#endif
+#ifndef TOA_WAVE21_SAFE_REF_ZC
+#define TOA_WAVE21_SAFE_REF_ZC 1 /* Do not zero-copy REF/REFE/REFS within 512KB of tadr (volatile per-frame DMA scratch arena) */
+#endif
+#ifndef TOA_WAVE21_FENCE_FLUSH
+#define TOA_WAVE21_FENCE_FLUSH 1 /* Flush Core 2 3D batch before releasing Core 0 at ch==7 frame fence so hle_ram ping-pong buffers cannot race */
+#endif
+#ifndef TOA_WAVE22_NO_ZC_RACE
+#define TOA_WAVE22_NO_ZC_RACE 0 /* Dialed back: blanket snapshot eliminated flashes 100% but cost ~3-4 FPS; replaced by TOA_WAVE22_AUTO_VOL_ZC */
+#endif
+#ifndef TOA_WAVE22_AUTO_VOL_ZC
+#define TOA_WAVE22_AUTO_VOL_ZC 1 /* Auto-detect mutating 64KB hle_ram pages via 3-word signature; keep static assets zero-copy for full FPS while copying volatile pages & <512B packets inline */
+#endif
+#ifndef TOA_WAVE22_AUTO_VOL_COALESCE
+#define TOA_WAVE22_AUTO_VOL_COALESCE 1 /* Coalesce nearby volatile 64KB pages (+/-16 pages) with +/-4 page padding so dynamic heap arenas lock down in 1-2 hits instead of flickering per newly touched chunk */
+#endif
+#ifndef TOA_WAVE22_SAFE_PEND_COPY
+#define TOA_WAVE22_SAFE_PEND_COPY 1 /* Always snapshot pending texture uploads into s_pend_buf instead of holding raw hle_ram pointers until draw time, preventing Core 0 staging-buffer overwrites from baking corrupted tiles into cached textures */
+#endif
+#ifndef TOA_WAVE22_P4_SPAN_FIX
+#define TOA_WAVE22_P4_SPAN_FIX 1 /* Fix PSMT4 sub-page block span (32x32->3 blks, 32x64/64x64->12 blks) so bottom halves of 4-bit textures flush & hash completely */
+#endif
+extern void hle_sysc_top3_str(char *buf, size_t sz, uint32_t frames);
 typedef struct { float x, y, z; float u, v; uint32_t col; } ToaV3d;
+typedef struct {
+    float x, y, z;
+    float u, v;
+    int8_t nx, ny, nz, pad;
+    uint8_t idx[4];
+    uint8_t w[4];
+} ToaV3dSkin4; /* 32 bytes == sizeof(GxvVert), fits in-place in B->out */
 static int s_v3d_ready = 0, s_v3d_layout = -1;
+static int s_v3d_skin4_ready = 0, s_v3d_skin4_layout = -1;
 static uint32_t s_draws_v3d = 0;
 static float s_v3d_last_m[16];
 static float s_v3d_last_vp0 = 0.0f, s_v3d_last_vp1 = 0.0f, s_v3d_last_vp2 = 0.0f;
@@ -163,6 +250,25 @@ static inline uint32_t addr32(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) 
     return (((bp + (page << 5)) << 8) + (uint32_t)s_p32_page_lut[y & 31u][x & 63u]) & 0x3FFFFCu;
 }
 
+#if TOA_WAVE12B_P16_LUT
+static uint16_t s_p16_page_lut[64][64];
+static int s_p16_lut_ready = 0;
+static void init_p16_page_lut(void) {
+    if (s_p16_lut_ready) return;
+    for (uint32_t y = 0; y < 64u; y++) {
+        uint32_t by = (y >> 3) * 4u;
+        uint32_t col = (y & 7u) >> 1;
+        uint32_t cy = (y & 1u) * 8u;
+        for (uint32_t x = 0; x < 64u; x++) {
+            uint32_t blk  = (uint32_t)blk16[by + (x >> 4)];
+            uint32_t word = (uint32_t)col32[cy + (x & 7u)];
+            uint32_t half = (x >> 3) & 1u;
+            s_p16_page_lut[y][x] = (uint16_t)(blk * 256u + col * 64u + word * 4u + half * 2u);
+        }
+    }
+    s_p16_lut_ready = 1;
+}
+#endif
 static inline uint32_t addr16(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
     /* Exact PS2 GS PSMCT16 column layout: x=0..7 -> low u16, x=8..15 -> high u16 of col32 word */
     uint32_t page = (y >> 6) * (bw ? bw : 1u) + (x >> 6);
@@ -225,6 +331,59 @@ static inline uint32_t addr4_nib(uint32_t bp, uint32_t bw, uint32_t x, uint32_t 
     uint32_t page = (y >> 7) * bwp + (x >> 7);
     return ((((bp + (page << 5)) << 8) << 1) + (uint32_t)s_p4_page_lut[y & 127u][x & 127u]) & 0x7FFFFFu;
 }
+#if TOA_WAVE12B_SWZ_DIRECT
+static uint8_t s_p8_from_p32_y[64][128];
+static uint8_t s_p8_from_p32_xb[64][128];
+static int s_p8_from_p32_ready = 0;
+static void init_p8_from_p32_lut(void) {
+    if (s_p8_from_p32_ready) return;
+    if (!s_p32_lut_ready) init_p32_page_lut();
+    if (!s_p8_lut_ready) init_p8_page_lut();
+    uint16_t inv[2048];
+    for (uint32_t uy = 0; uy < 32u; uy++)
+        for (uint32_t ux = 0; ux < 64u; ux++)
+            inv[s_p32_page_lut[uy][ux] >> 2] = (uint16_t)((uy << 6) | ux);
+    for (uint32_t ty = 0; ty < 64u; ty++) {
+        for (uint32_t tx = 0; tx < 128u; tx++) {
+            uint32_t boff = (uint32_t)s_p8_page_lut[ty][tx];
+            uint16_t p = inv[boff >> 2];
+            s_p8_from_p32_y[ty][tx]  = (uint8_t)(p >> 6);
+            s_p8_from_p32_xb[ty][tx] = (uint8_t)(((p & 63u) << 2) | (boff & 3u));
+        }
+    }
+    s_p8_from_p32_ready = 1;
+}
+static uint8_t s_p4_from_p16_y[128][128];
+static uint8_t s_p4_from_p16_xn[128][128];
+static int s_p4_from_p16_ready = 0;
+static void init_p4_from_p16_lut(void) {
+    if (s_p4_from_p16_ready) return;
+#if TOA_WAVE12B_P16_LUT
+    if (!s_p16_lut_ready) init_p16_page_lut();
+#endif
+    if (!s_p4_lut_ready) init_p4_page_lut();
+    uint16_t inv[4096];
+    for (uint32_t uy = 0; uy < 64u; uy++) {
+        for (uint32_t ux = 0; ux < 64u; ux++) {
+#if TOA_WAVE12B_P16_LUT
+            uint32_t hoff = (uint32_t)s_p16_page_lut[uy][ux];
+#else
+            uint32_t hoff = addr16(0u, 1u, ux, uy);
+#endif
+            inv[hoff >> 1] = (uint16_t)((uy << 6) | ux);
+        }
+    }
+    for (uint32_t ty = 0; ty < 128u; ty++) {
+        for (uint32_t tx = 0; tx < 128u; tx++) {
+            uint32_t noff = (uint32_t)s_p4_page_lut[ty][tx];
+            uint16_t p = inv[noff >> 2];
+            s_p4_from_p16_y[ty][tx]  = (uint8_t)(p >> 6);
+            s_p4_from_p16_xn[ty][tx] = (uint8_t)(((p & 63u) << 2) | (noff & 3u));
+        }
+    }
+    s_p4_from_p16_ready = 1;
+}
+#endif
 
 static uint64_t g_texa = 0x0000008000008000ULL;
 static uint32_t g_zbp = 0xFFFFFFFFu;
@@ -569,14 +728,41 @@ typedef struct {
     uint8_t used_bits[32];
     uint32_t frame;
 } VitaTexEnt;
+#ifndef TOA_WAVE11_TEX_CACHE
+#define TOA_WAVE11_TEX_CACHE 1
+#endif
+#ifndef TOA_WAVE11_DIRECT_TEX
+#define TOA_WAVE11_DIRECT_TEX 1
+#endif
+#if TOA_WAVE11_TEX_CACHE
+#define VITA_TEX_SETS 512
+#else
 #define VITA_TEX_SETS 256
+#endif
 #define VITA_TEX_WAYS 4
 #define VITA_TEX_MAX  (VITA_TEX_SETS * VITA_TEX_WAYS)
 static VitaTexEnt s_vtex[VITA_TEX_MAX];
 static uint32_t s_vtex_age = 1;
+#if TOA_WAVE17_SRC_TEX_CACHE
+typedef struct {
+    const uint8_t *src_ptr;
+    uint32_t src_bytes, tpsm, tbw, tw, th, direct_mode;
+    uint32_t cbp, cpsm, csa, cgen, age, frame;
+    uint64_t thash, chash;
+    int tex, fmt, w, h;
+    uint8_t has_trans, min_a, max_a;
+    uint8_t used_bits[32];
+} DirectSrcTexEnt;
+#define DSRC_TEX_SETS 256u
+#define DSRC_TEX_WAYS 4u
+#define DSRC_TEX_MAX  (DSRC_TEX_SETS * DSRC_TEX_WAYS)
+static DirectSrcTexEnt s_dsrc_tex[DSRC_TEX_MAX];
+static uint32_t s_dsrc_hits = 0, s_dsrc_cs = 0, s_dsrc_miss = 0;
+#endif
 static uint32_t s_tex_tmp[512 * 512];
 static uint8_t  s_tex_p8[512 * 512];
 static uint32_t s_tex_hits, s_tex_miss, s_tex_miss_m0, s_tex_clut_swap, s_tex_fail, s_draws_2d, s_draws_3d, s_skip_fbp;
+static uint32_t s_tm_p8, s_tm_p4, s_tm_p32, s_tm_oth, s_tm_rgn, s_tm_evsf, s_tm_recreate, s_tm_direct;
 static uint32_t s_uv2_skip, s_uv16_cnt, g_seen_clamp;
 static int g_has_uv = 0;
 static uint64_t s_us_3d, s_us_tex, s_us_up, s_us_pres, s_last_pres_us;
@@ -674,10 +860,18 @@ static uint64_t vram_hash_tex(uint32_t tbp, uint32_t tbw, uint32_t tpsm, int ful
             else if (full_w <= 64 && full_h <= 32) nb_blk = 8u;
             else if (full_w <= 64 && full_h <= 64) nb_blk = 16u;
         } else if (tpsm == 0x14u) {
+#if TOA_WAVE22_P4_SPAN_FIX
+            if (full_w <= 32 && full_h <= 16) nb_blk = 1u;
+            else if (full_w <= 32 && full_h <= 32) nb_blk = 3u;
+            else if (full_w <= 64 && full_h <= 32) nb_blk = 4u;
+            else if (full_w <= 64 && full_h <= 64) nb_blk = 12u;
+            else if (full_w <= 128 && full_h <= 64) nb_blk = 16u;
+#else
             if (full_w <= 32 && full_h <= 32) nb_blk = 2u;
             else if (full_w <= 64 && full_h <= 32) nb_blk = 4u;
             else if (full_w <= 64 && full_h <= 64) nb_blk = 8u;
             else if (full_w <= 128 && full_h <= 64) nb_blk = 16u;
+#endif
         } else if (tpsm == 0x00u || tpsm == 0x1Bu || tpsm == 0x24u || tpsm == 0x2Cu) {
             if (full_w <= 16 && full_h <= 16) nb_blk = 4u;
             else if (full_w <= 32 && full_h <= 16) nb_blk = 8u;
@@ -741,7 +935,7 @@ static uint64_t vram_hash_clut(uint32_t cbp, uint32_t tpsm, uint32_t *out_nb) {
 #endif
 static uint64_t s_p1_up = 0, s_p1_cull = 0, s_p1_tex = 0, s_p1_enq = 0, s_p1_emit = 0, s_p1_c2w = 0, s_p1_vif = 0;
 static uint64_t s_p2_stat = 0, s_p2_skin = 0, s_p1_steal = 0;
-static uint64_t s_p1_gif = 0, s_p1_vum = 0, s_p1_tail = 0;
+static uint64_t s_p1_gif = 0, s_p1_vum = 0, s_p1_tail = 0, s_p1_mpg47 = 0, s_p1_p3 = 0, s_p1_c1b = 0, s_p1_c2s = 0;
 static uint32_t s_p1_nseg = 0, s_p1_zcm = 0, s_p1_zcr = 0, s_p1_zcc = 0, s_p1_zcl = 0, s_p1_tvh = 0, s_p1_tvc = 0, s_p1_steal_n = 0;
 #define P1_ON() ((g_frame_no % 30) == 15)
 #define P1_T0(v) uint64_t v = P1_ON() ? sceKernelGetProcessTimeWide() : 0ULL
@@ -749,6 +943,9 @@ static uint32_t s_p1_nseg = 0, s_p1_zcm = 0, s_p1_zcr = 0, s_p1_zcc = 0, s_p1_zc
 static void flush_pending_uploads(void);
 static void flush_pending_uploads_range(uint32_t lo, uint32_t hi);
 static uint64_t pend_lookup_hash(uint32_t bp, uint32_t is_clut);
+static const uint8_t *pend_lookup_direct(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t w, uint32_t h, uint32_t span, uint32_t min_bytes, int *out_mode, const uint8_t **out_zc_ptr, uint32_t *out_nbytes, uint64_t *out_hash);
+static uint32_t pend_get_cnt(void);
+static void pend_debug_match(uint32_t bp, uint32_t span, uint32_t *odpsm, uint32_t *odbw, uint32_t *orrw, uint32_t *orrh);
 static inline uint32_t tex_blk_span(uint32_t tbw, uint32_t tpsm, int full_w, int full_h) {
     if (tpsm == 0x13u) {
         if (full_w <= 32 && full_h <= 16) return 2u;
@@ -756,10 +953,18 @@ static inline uint32_t tex_blk_span(uint32_t tbw, uint32_t tpsm, int full_w, int
         if (full_w <= 64 && full_h <= 32) return 8u;
         if (full_w <= 64 && full_h <= 64) return 16u;
     } else if (tpsm == 0x14u) {
+#if TOA_WAVE22_P4_SPAN_FIX
+        if (full_w <= 32 && full_h <= 16) return 1u;
+        if (full_w <= 32 && full_h <= 32) return 3u;
+        if (full_w <= 64 && full_h <= 32) return 4u;
+        if (full_w <= 64 && full_h <= 64) return 12u;
+        if (full_w <= 128 && full_h <= 64) return 16u;
+#else
         if (full_w <= 32 && full_h <= 32) return 2u;
         if (full_w <= 64 && full_h <= 32) return 4u;
         if (full_w <= 64 && full_h <= 64) return 8u;
         if (full_w <= 128 && full_h <= 64) return 16u;
+#endif
     } else if (tpsm == 0x00u || tpsm == 0x1Bu || tpsm == 0x24u || tpsm == 0x2Cu) {
         if (full_w <= 16 && full_h <= 16) return 4u;
         if (full_w <= 32 && full_h <= 16) return 8u;
@@ -778,12 +983,13 @@ static uint32_t s_vt_gen = 0xFFFFFFFFu, s_vt_tbp0, s_vt_tbw, s_vt_tpsm, s_vt_tw,
 static uint32_t s_vt_cbp, s_vt_cpsm, s_vt_csa;
 static uint64_t s_vt_clamp1;
 static int      s_vt_tex = 0;
+static uint32_t *s_vt_frame_ptr = NULL;
 static float    s_vt_su = 1.0f, s_vt_sv = 1.0f;
 static uint8_t  s_vt_trans = 0, s_vt_mina = 0, s_vt_maxa = 0;
-static inline void vtex_cache_store(int tex, uint8_t tr, uint8_t mina, uint8_t maxa) {
+static inline void vtex_cache_store(int tex, uint8_t tr, uint8_t mina, uint8_t maxa, uint32_t *frame_ptr) {
     s_vt_gen = g_vram_gen; s_vt_tbp0 = g_tbp0; s_vt_tbw = g_tbw; s_vt_tpsm = g_tpsm;
     s_vt_tw = g_tw; s_vt_th = g_th; s_vt_cbp = g_cbp; s_vt_cpsm = g_cpsm; s_vt_csa = g_csa;
-    s_vt_clamp1 = g_clamp1; s_vt_tex = tex; s_vt_su = s_last_uv_su; s_vt_sv = s_last_uv_sv;
+    s_vt_clamp1 = g_clamp1; s_vt_tex = tex; s_vt_frame_ptr = frame_ptr; s_vt_su = s_last_uv_su; s_vt_sv = s_last_uv_sv;
     s_vt_trans = tr; s_vt_mina = mina; s_vt_maxa = maxa;
 }
 /* Hash-based HD Texture Pack Loader (ux0:data/toa/textures/<16-hex-thash>.tga).
@@ -893,6 +1099,9 @@ static int vita_get_tex(void) {
     if (s_vt_tex > 0 && s_vt_gen == g_vram_gen && s_vt_tbp0 == g_tbp0 && s_vt_tbw == g_tbw &&
         s_vt_tpsm == g_tpsm && s_vt_tw == g_tw && s_vt_th == g_th && s_vt_clamp1 == g_clamp1 &&
         s_vt_cbp == g_cbp && s_vt_cpsm == g_cpsm && s_vt_csa == g_csa) {
+#if TOA_WAVE18_DSRC_SAFE
+        if (s_vt_frame_ptr) *s_vt_frame_ptr = (uint32_t)g_frame_no;
+#endif
         s_last_uv_su = s_vt_su; s_last_uv_sv = s_vt_sv;
         s_last_tex_trans = s_vt_trans; s_last_min_a = s_vt_mina; s_last_max_a = s_vt_maxa;
         s_tex_hits++;
@@ -943,9 +1152,19 @@ static int vita_get_tex(void) {
         }
     }
     uint64_t chash = _ch ? (_ch ^ ((uint64_t)g_csa << 48) ^ ((uint64_t)g_cpsm << 56)) : 0ULL;
+#ifndef TOA_WAVE11B_TBP_HASH
+#define TOA_WAVE11B_TBP_HASH 1
+#endif
     uint32_t h;
     if (thash) {
-        uint64_t kh = thash ^ (chash * 0x9E3779B97F4A7C15ULL) ^ (rgn_key * 0xBF58476D1CE4E5B9ULL) ^ ((uint64_t)g_tpsm << 40) ^ ((uint64_t)g_tw << 48) ^ ((uint64_t)g_th << 52);
+        uint64_t kh = thash ^ (rgn_key * 0xBF58476D1CE4E5B9ULL)
+#if !TOA_WAVE13_CLUT_FAST
+                    ^ (chash * 0x9E3779B97F4A7C15ULL)
+#endif
+#if TOA_WAVE11B_TBP_HASH
+                    ^ ((uint64_t)g_tbp0 * 0x517CC1B727220A95ULL)
+#endif
+                    ^ ((uint64_t)g_tpsm << 40) ^ ((uint64_t)g_tw << 48) ^ ((uint64_t)g_th << 52);
         h = (uint32_t)(kh ^ (kh >> 32));
     } else {
         uint32_t key_cbp = is_pal ? g_cbp : 0u;
@@ -955,6 +1174,10 @@ static int vita_get_tex(void) {
     int base = (int)(h & (VITA_TEX_SETS - 1u)) * VITA_TEX_WAYS;
     int oldest = base; uint32_t old_age = 0xFFFFFFFFu;
     int oldest_oldf = -1; uint32_t old_age_oldf = 0xFFFFFFFFu;
+#if TOA_WAVE13_CLUT_FAST
+    int pix_oldf = -1; uint32_t pix_oldf_age = 0xFFFFFFFFu;
+    int pix_samef = -1; uint32_t pix_samef_age = 0xFFFFFFFFu;
+#endif
     uint32_t cur_fno = (uint32_t)g_frame_no;
     for (int j = 0; j < VITA_TEX_WAYS; j++) {
         VitaTexEnt *e = &s_vtex[base + j];
@@ -962,15 +1185,21 @@ static int vita_get_tex(void) {
             if (thash && e->thash == thash && e->tbp0 == g_tbp0) {
                 if (!is_pal || (chash ? (e->chash == chash) : (e->cbp == g_cbp && e->cpsm == g_cpsm && e->csa == g_csa && e->cgen == cgen))) {
                     e->age = ++s_vtex_age; e->frame = cur_fno; s_tex_hits++; s_last_tex_trans = e->has_trans; s_last_min_a = e->min_a; s_last_max_a = e->max_a;
-                    vtex_cache_store(e->tex, e->has_trans, e->min_a, e->max_a);
+                    vtex_cache_store(e->tex, e->has_trans, e->min_a, e->max_a, &e->frame);
                     PROF_ADD(s_us_tex, t0);
                     return e->tex;
                 }
+#if TOA_WAVE13_CLUT_FAST
+                if (is_pal && e->fmt == GXV_TEX_P8) {
+                    if (e->frame != cur_fno && e->age < pix_oldf_age) { pix_oldf = base + j; pix_oldf_age = e->age; }
+                    else if (e->frame == cur_fno && e->age < pix_samef_age) { pix_samef = base + j; pix_samef_age = e->age; }
+                }
+#endif
             } else if (!thash && e->thash == 0 && e->tbp0 == g_tbp0 && e->tbw == g_tbw &&
                        (!is_pal || (e->cbp == g_cbp && e->cpsm == g_cpsm && e->csa == g_csa))) {
                 if (e->tgen == tgen && e->cgen == cgen) {
                     e->age = ++s_vtex_age; e->frame = cur_fno; s_tex_hits++; s_last_tex_trans = e->has_trans; s_last_min_a = e->min_a; s_last_max_a = e->max_a;
-                    vtex_cache_store(e->tex, e->has_trans, e->min_a, e->max_a);
+                    vtex_cache_store(e->tex, e->has_trans, e->min_a, e->max_a, &e->frame);
                     PROF_ADD(s_us_tex, t0);
                     return e->tex;
                 }
@@ -980,7 +1209,7 @@ static int vita_get_tex(void) {
                     uint32_t pal[256]; e->has_trans = (uint8_t)vita_build_pal(pal, e->used_bits, &e->min_a, &e->max_a); s_last_tex_trans = e->has_trans; s_last_min_a = e->min_a; s_last_max_a = e->max_a;
                     gxv_tex_palette(e->tex, pal, (g_tpsm == 0x13 || g_tpsm == 0x1B) ? 256u : 16u);
                     e->cgen = cgen; e->age = ++s_vtex_age; e->frame = cur_fno; s_tex_clut_swap++;
-                    vtex_cache_store(e->tex, e->has_trans, e->min_a, e->max_a);
+                    vtex_cache_store(e->tex, e->has_trans, e->min_a, e->max_a, &e->frame);
                     PROF_ADD(s_us_tex, t0);
                     return e->tex;
                 }
@@ -993,14 +1222,213 @@ static int vita_get_tex(void) {
         else if (e->frame != cur_fno && e->age < old_age_oldf) { oldest_oldf = base + j; old_age_oldf = e->age; }
         else if (e->age < old_age) { oldest = base + j; old_age = e->age; }
     }
+#if TOA_WAVE13_CLUT_FAST
+    if (is_pal && thash) {
+        int swap_idx = (pix_oldf >= 0) ? pix_oldf : ((oldest_oldf < 0 && pix_samef >= 0) ? pix_samef : -1);
+        if (swap_idx >= 0) {
+            VitaTexEnt *e = &s_vtex[swap_idx];
+            flush_pending_uploads_range(g_cbp, g_cbp + 16u);
+            if (e->frame == cur_fno) { j3d_flush(); b3d_flush(); ink_flush(); }
+            uint32_t pal[256]; e->has_trans = (uint8_t)vita_build_pal(pal, e->used_bits, &e->min_a, &e->max_a);
+            s_last_tex_trans = e->has_trans; s_last_min_a = e->min_a; s_last_max_a = e->max_a;
+            gxv_tex_palette(e->tex, pal, (g_tpsm == 0x13 || g_tpsm == 0x1B) ? 256u : 16u);
+            e->cbp = g_cbp; e->cpsm = g_cpsm; e->csa = g_csa; e->cgen = cgen; e->chash = chash;
+            e->age = ++s_vtex_age; e->frame = cur_fno; s_tex_clut_swap++;
+            vtex_cache_store(e->tex, e->has_trans, e->min_a, e->max_a, &e->frame);
+            PROF_ADD(s_us_tex, t0);
+            return e->tex;
+        }
+    }
+#endif
     if (oldest_oldf >= 0) oldest = oldest_oldf;
-    flush_pending_uploads_range(g_tbp0, g_tbp0 + tex_blk_span(g_tbw, g_tpsm, full_w, full_h));
+    static int s_tmd_log = 0;
+    int _tmd = (__builtin_expect(s_tex_miss >= 300u && s_tmd_log < 10, 0));
+    uint64_t _tm0 = 0, _tm1 = 0, _tm2 = 0;
+    uint32_t _pcnt_pre = _tmd ? pend_get_cnt() : 0u;
+    uint32_t _udpsm = 0xFFu, _udbw = 0u, _urrw = 0u, _urrh = 0u;
+    if (_tmd) _tm0 = sceKernelGetProcessTimeWide();
+    uint32_t tspan = tex_blk_span(g_tbw, g_tpsm, full_w, full_h);
+    if (_tmd) pend_debug_match(g_tbp0, tspan, &_udpsm, &_udbw, &_urrw, &_urrh);
+    const uint8_t *direct_src = NULL;
+    const uint8_t *direct_zc_ptr = NULL;
+    uint32_t direct_nbytes = 0u;
+    uint64_t direct_hash = 0ULL;
+    int direct_mode = 0;
+#if TOA_WAVE11_DIRECT_TEX
+    if (rgn_key == 0ULL && (g_tpsm == 0x13u || g_tpsm == 0x14u || g_tpsm == 0x00u)) {
+        uint32_t need_b = (g_tpsm == 0x00u) ? ((uint32_t)tw * (uint32_t)th * 4u)
+                        : (g_tpsm == 0x14u) ? (((uint32_t)tw * (uint32_t)th + 1u) >> 1)
+                        : ((uint32_t)tw * (uint32_t)th);
+        direct_src = pend_lookup_direct(g_tbp0, g_tbw, g_tpsm, (uint32_t)tw, (uint32_t)th, tspan, need_b, &direct_mode, &direct_zc_ptr, &direct_nbytes, &direct_hash);
+    }
+#endif
+#if TOA_WAVE17_SRC_TEX_CACHE
+    if (is_pal && rgn_key == 0ULL && direct_src && direct_zc_ptr && direct_mode >= 1 && direct_mode <= 3 && chash != 0ULL && !hd_tex_has(thash)) {
+        uint64_t dkh = direct_hash ^ ((uint64_t)(uintptr_t)direct_zc_ptr * 0x9E3779B97F4A7C15ULL)
+                     ^ ((uint64_t)direct_nbytes * 0xBF58476D1CE4E5B9ULL)
+#if TOA_WAVE18_DSRC_SAFE
+                     ^ (chash * 0x517CC1B727220A95ULL)
+#endif
+                     ^ ((uint64_t)g_tpsm << 40) ^ ((uint64_t)g_tw << 48) ^ ((uint64_t)g_th << 52) ^ ((uint64_t)direct_mode << 56);
+        uint32_t dh = (uint32_t)(dkh ^ (dkh >> 32));
+        uint32_t dbase = (dh & (DSRC_TEX_SETS - 1u)) * DSRC_TEX_WAYS;
+        int d_oldest = (int)dbase; uint32_t d_old_age = 0xFFFFFFFFu;
+        int d_oldest_oldf = -1; uint32_t d_old_age_oldf = 0xFFFFFFFFu;
+#if !TOA_WAVE18_DSRC_SAFE
+        int d_pix_oldf = -1; uint32_t d_pix_oldf_age = 0xFFFFFFFFu;
+        int d_pix_samef = -1; uint32_t d_pix_samef_age = 0xFFFFFFFFu;
+#endif
+        for (uint32_t dj = 0; dj < DSRC_TEX_WAYS; dj++) {
+            DirectSrcTexEnt *de = &s_dsrc_tex[dbase + dj];
+            if (de->tex > 0 && de->src_ptr == direct_zc_ptr && de->src_bytes == direct_nbytes && de->thash == direct_hash &&
+                de->tpsm == g_tpsm && de->tbw == g_tbw && de->tw == g_tw && de->th == g_th && de->direct_mode == (uint32_t)direct_mode) {
+                if (de->chash == chash) {
+                    de->age = ++s_vtex_age; de->frame = cur_fno;
+                    s_dsrc_hits++; s_tex_hits++;
+                    s_last_tex_trans = de->has_trans; s_last_min_a = de->min_a; s_last_max_a = de->max_a;
+                    vtex_cache_store(de->tex, de->has_trans, de->min_a, de->max_a, &de->frame);
+                    PROF_ADD(s_us_tex, t0);
+                    return de->tex;
+                }
+#if !TOA_WAVE18_DSRC_SAFE
+                if (de->frame != cur_fno && de->age < d_pix_oldf_age) { d_pix_oldf = (int)(dbase + dj); d_pix_oldf_age = de->age; }
+                else if (de->frame == cur_fno && de->age < d_pix_samef_age) { d_pix_samef = (int)(dbase + dj); d_pix_samef_age = de->age; }
+#endif
+            }
+            if (de->tex <= 0) { d_oldest_oldf = (int)(dbase + dj); d_old_age_oldf = 0; d_oldest = (int)(dbase + dj); d_old_age = 0; }
+            else if (de->frame != cur_fno && de->age < d_old_age_oldf) { d_oldest_oldf = (int)(dbase + dj); d_old_age_oldf = de->age; }
+            else if (de->age < d_old_age) { d_oldest = (int)(dbase + dj); d_old_age = de->age; }
+        }
+#if !TOA_WAVE18_DSRC_SAFE
+        int d_swap = (d_pix_oldf >= 0) ? d_pix_oldf : ((d_oldest_oldf < 0 && d_pix_samef >= 0) ? d_pix_samef : -1);
+        if (d_swap >= 0) {
+            DirectSrcTexEnt *de = &s_dsrc_tex[d_swap];
+            flush_pending_uploads_range(g_cbp, g_cbp + 16u);
+            if (de->frame == cur_fno) { j3d_flush(); b3d_flush(); ink_flush(); }
+            uint32_t pal[256]; de->has_trans = (uint8_t)vita_build_pal(pal, de->used_bits, &de->min_a, &de->max_a);
+            s_last_tex_trans = de->has_trans; s_last_min_a = de->min_a; s_last_max_a = de->max_a;
+            gxv_tex_palette(de->tex, pal, (g_tpsm == 0x13 || g_tpsm == 0x1B) ? 256u : 16u);
+            de->cbp = g_cbp; de->cpsm = g_cpsm; de->csa = g_csa; de->cgen = cgen; de->chash = chash;
+            de->age = ++s_vtex_age; de->frame = cur_fno; s_dsrc_cs++; s_tex_clut_swap++;
+            vtex_cache_store(de->tex, de->has_trans, de->min_a, de->max_a, &de->frame);
+            PROF_ADD(s_us_tex, t0);
+            return de->tex;
+        }
+#endif
+        if (d_oldest_oldf >= 0) d_oldest = d_oldest_oldf;
+        DirectSrcTexEnt *de = &s_dsrc_tex[d_oldest];
+        if (de->tex > 0 && de->frame == cur_fno) {
+            s_tm_evsf++;
+            if (s_defer_tex_n < 512) { if (s_vt_tex == de->tex) { s_vt_tex = 0; s_vt_frame_ptr = NULL; } s_defer_tex[s_defer_tex_n++] = de->tex; de->tex = 0; }
+            else { j3d_flush(); b3d_flush(); ink_flush(); }
+        }
+        flush_pending_uploads_range(g_cbp, g_cbp + 16u);
+        s_dsrc_miss++; s_tex_miss++; s_tm_direct++;
+        if (g_tpsm == 0x13u) s_tm_p8++; else if (g_tpsm == 0x14u) s_tm_p4++; else s_tm_oth++;
+        if (de->tex <= 0 || de->w != tw || de->h != th || de->fmt != GXV_TEX_P8) {
+            s_tm_recreate++;
+            if (de->tex > 0) { if (s_vt_tex == de->tex) { s_vt_tex = 0; s_vt_frame_ptr = NULL; } gxv_tex_destroy(de->tex); }
+            de->tex = gxv_tex_create_fmt((unsigned)tw, (unsigned)th, GXV_TEX_P8);
+            de->w = tw; de->h = th; de->fmt = GXV_TEX_P8;
+        }
+        if (de->tex <= 0) { s_tex_fail++; PROF_ADD(s_us_tex, t0); return 0; }
+        memset(de->used_bits, 0, sizeof(de->used_bits));
+        const uint8_t *up_buf = s_tex_p8;
+        if (g_tpsm == 0x13 && direct_mode == 1) {
+            uint32_t npix = (uint32_t)tw * (uint32_t)th;
+            uint8_t used[256]; memset(used, 0, sizeof(used));
+            for (uint32_t i = 0; i < npix; i++) used[direct_src[i]] = 1;
+            for (uint32_t bi = 0; bi < 256u; bi++) if (used[bi]) de->used_bits[bi >> 3] |= (uint8_t)(1u << (bi & 7u));
+            up_buf = direct_src;
+#if TOA_WAVE12B_SWZ_DIRECT
+        } else if (g_tpsm == 0x13 && direct_mode == 2) {
+            if (!s_p8_from_p32_ready) init_p8_from_p32_lut();
+            uint32_t stride = (uint32_t)tw * 2u;
+            uint8_t used[256]; memset(used, 0, sizeof(used));
+            for (uint32_t ty = 0; ty < (uint32_t)th; ty++) {
+                uint8_t *dst_row = s_tex_p8 + ty * (uint32_t)tw;
+                const uint8_t *src_py = direct_src + ((ty >> 6) << 5) * stride;
+                const uint8_t *iy_row = s_p8_from_p32_y[ty & 63u];
+                const uint8_t *ix_row = s_p8_from_p32_xb[ty & 63u];
+                for (uint32_t tx0 = 0; tx0 < (uint32_t)tw; tx0 += 128u) {
+                    uint32_t chunk = ((uint32_t)tw - tx0 < 128u) ? ((uint32_t)tw - tx0) : 128u;
+                    const uint8_t *src_pg = src_py + (tx0 << 1);
+                    uint8_t *dr = dst_row + tx0;
+                    for (uint32_t x = 0; x < chunk; x++) {
+                        uint8_t idx = src_pg[(uint32_t)iy_row[x] * stride + ix_row[x]];
+                        dr[x] = idx; used[idx] = 1;
+                    }
+                }
+            }
+            for (uint32_t bi = 0; bi < 256u; bi++) if (used[bi]) de->used_bits[bi >> 3] |= (uint8_t)(1u << (bi & 7u));
+#endif
+        } else if (g_tpsm == 0x14 && direct_mode == 1) {
+            uint32_t npix = (uint32_t)tw * (uint32_t)th;
+            uint16_t used_mask = 0u;
+            uint32_t nbytes = npix >> 1;
+            for (uint32_t i = 0; i < nbytes; i++) {
+                uint8_t b = direct_src[i];
+                uint8_t lo = b & 0x0Fu, hi = b >> 4;
+                s_tex_p8[i * 2u] = lo; s_tex_p8[i * 2u + 1u] = hi;
+                used_mask |= (uint16_t)((1u << lo) | (1u << hi));
+            }
+            if (npix & 1u) { uint8_t lo = direct_src[nbytes] & 0x0Fu; s_tex_p8[npix - 1u] = lo; used_mask |= (uint16_t)(1u << lo); }
+            de->used_bits[0] = (uint8_t)(used_mask & 0xFFu); de->used_bits[1] = (uint8_t)(used_mask >> 8);
+#if TOA_WAVE12B_SWZ_DIRECT
+        } else if (g_tpsm == 0x14 && direct_mode == 3) {
+            if (!s_p4_from_p16_ready) init_p4_from_p16_lut();
+            uint32_t stride = (uint32_t)tw;
+            uint16_t used_mask = 0u;
+            for (uint32_t ty = 0; ty < (uint32_t)th; ty++) {
+                uint8_t *dst_row = s_tex_p8 + ty * (uint32_t)tw;
+                const uint8_t *src_py = direct_src + ((ty >> 7) << 6) * stride;
+                const uint8_t *iy_row = s_p4_from_p16_y[ty & 127u];
+                const uint8_t *ix_row = s_p4_from_p16_xn[ty & 127u];
+                for (uint32_t tx0 = 0; tx0 < (uint32_t)tw; tx0 += 128u) {
+                    uint32_t chunk = ((uint32_t)tw - tx0 < 128u) ? ((uint32_t)tw - tx0) : 128u;
+                    const uint8_t *src_pg = src_py + tx0;
+                    uint8_t *dr = dst_row + tx0;
+                    for (uint32_t x = 0; x < chunk; x++) {
+                        uint8_t xn = ix_row[x];
+                        uint8_t b = src_pg[(uint32_t)iy_row[x] * stride + (xn >> 1)];
+                        uint8_t idx = (xn & 1u) ? (b >> 4) : (b & 0x0Fu);
+                        dr[x] = idx; used_mask |= (uint16_t)(1u << idx);
+                    }
+                }
+            }
+            de->used_bits[0] = (uint8_t)(used_mask & 0xFFu); de->used_bits[1] = (uint8_t)(used_mask >> 8);
+#endif
+        }
+        uint32_t pal[256]; de->has_trans = (uint8_t)vita_build_pal(pal, de->used_bits, &de->min_a, &de->max_a);
+        s_last_tex_trans = de->has_trans; s_last_min_a = de->min_a; s_last_max_a = de->max_a;
+        int _ru = gxv_tex_update(de->tex, up_buf, (unsigned)tw);
+        int _rp = gxv_tex_palette(de->tex, pal, (g_tpsm == 0x13 || g_tpsm == 0x1B) ? 256u : 16u);
+        if (_ru < 0 || _rp < 0) LOG("GXV_TEX_ERR tex=%d ru=%d rp=%d tbp=0x%x %dx%d\n", de->tex, _ru, _rp, g_tbp0, tw, th);
+        de->src_ptr = direct_zc_ptr; de->src_bytes = direct_nbytes; de->thash = direct_hash;
+        de->tpsm = g_tpsm; de->tbw = g_tbw; de->tw = g_tw; de->th = g_th; de->direct_mode = (uint32_t)direct_mode;
+        de->cbp = g_cbp; de->cpsm = g_cpsm; de->csa = g_csa; de->cgen = cgen; de->chash = chash;
+        de->age = ++s_vtex_age; de->frame = cur_fno;
+        if (thash) seen_thash_add(thash);
+        vtex_cache_store(de->tex, de->has_trans, de->min_a, de->max_a, &de->frame);
+        PROF_ADD(s_us_tex, t0);
+        return de->tex;
+    }
+#endif
+    if (!direct_src) flush_pending_uploads_range(g_tbp0, g_tbp0 + tspan);
+    else s_tm_direct++;
     if (is_pal) flush_pending_uploads_range(g_cbp, g_cbp + 16u);
+    if (_tmd) _tm1 = sceKernelGetProcessTimeWide();
     s_tex_miss++;
     if (!thash) s_tex_miss_m0++;
+    if (g_tpsm == 0x13u) s_tm_p8++;
+    else if (g_tpsm == 0x14u) s_tm_p4++;
+    else if (g_tpsm == 0x00u) s_tm_p32++;
+    else s_tm_oth++;
+    if (rgn_key != 0ULL) s_tm_rgn++;
     int fmt = is_pal ? GXV_TEX_P8 : GXV_TEX_RGBA8;
     VitaTexEnt *e = &s_vtex[oldest];
     if (e->tex > 0 && e->frame == cur_fno) {
+        s_tm_evsf++;
         if (s_defer_tex_n < 512) { s_defer_tex[s_defer_tex_n++] = e->tex; e->tex = 0; }
         else { j3d_flush(); b3d_flush(); ink_flush(); }
     }
@@ -1021,10 +1449,19 @@ static int vita_get_tex(void) {
             }
         }
     }
+    int _did_rec = 0;
     if (e->tex <= 0 || e->w != tw || e->h != th || e->fmt != fmt) {
+        s_tm_recreate++; _did_rec = 1;
         if (e->tex > 0) { if (s_vt_tex == e->tex) s_vt_tex = 0; gxv_tex_destroy(e->tex); }
         e->tex = gxv_tex_create_fmt((unsigned)tw, (unsigned)th, fmt);
         e->w = tw; e->h = th; e->fmt = fmt;
+    }
+    if (_tmd) {
+        _tm2 = sceKernelGetProcessTimeWide();
+        s_tmd_log++;
+        LOG("TEX_MISS_D f=%d tbp=0x%x tbw=%u psm=0x%x %dx%d th=%08x ch=%08x pcnt=%u dir=%d up(psm=0x%x bw=%u %ux%u) rec=%d fl_us=%u al_us=%u\n",
+            g_frame_no, g_tbp0, g_tbw, g_tpsm, tw, th, (unsigned)thash, (unsigned)chash,
+            _pcnt_pre, direct_mode, _udpsm, _udbw, _urrw, _urrh, _did_rec, (unsigned)(_tm1 - _tm0), (unsigned)(_tm2 - _tm1));
     }
     if (e->tex <= 0) { s_tex_fail++; PROF_ADD(s_us_tex, t0); return 0; }
     if (is_pal) {
@@ -1045,6 +1482,39 @@ static int vita_get_tex(void) {
                     e->used_bits[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
                 }
             }
+        } else if (g_tpsm == 0x13 && direct_src && direct_mode == 1) {
+            uint32_t npix = (uint32_t)tw * (uint32_t)th;
+            uint8_t used[256]; memset(used, 0, sizeof(used));
+            for (uint32_t i = 0; i < npix; i++) used[direct_src[i]] = 1;
+            for (uint32_t bi = 0; bi < 256u; bi++) if (used[bi]) e->used_bits[bi >> 3] |= (uint8_t)(1u << (bi & 7u));
+            uint32_t pal[256]; e->has_trans = (uint8_t)vita_build_pal(pal, e->used_bits, &e->min_a, &e->max_a); s_last_tex_trans = e->has_trans; s_last_min_a = e->min_a; s_last_max_a = e->max_a;
+            int _ru = gxv_tex_update(e->tex, direct_src, (unsigned)tw);
+            int _rp = gxv_tex_palette(e->tex, pal, 256u);
+            if (_ru < 0 || _rp < 0) LOG("GXV_TEX_ERR tex=%d ru=%d rp=%d tbp=0x%x %dx%d\n", e->tex, _ru, _rp, g_tbp0, tw, th);
+            goto tex_done;
+#if TOA_WAVE12B_SWZ_DIRECT
+        } else if (g_tpsm == 0x13 && direct_src && direct_mode == 2) {
+            if (!s_p8_from_p32_ready) init_p8_from_p32_lut();
+            uint32_t stride = (uint32_t)tw * 2u;
+            uint8_t used[256]; memset(used, 0, sizeof(used));
+            for (uint32_t ty = 0; ty < (uint32_t)th; ty++) {
+                uint8_t *dst_row = s_tex_p8 + ty * (uint32_t)tw;
+                const uint8_t *src_py = direct_src + ((ty >> 6) << 5) * stride;
+                const uint8_t *iy_row = s_p8_from_p32_y[ty & 63u];
+                const uint8_t *ix_row = s_p8_from_p32_xb[ty & 63u];
+                for (uint32_t tx0 = 0; tx0 < (uint32_t)tw; tx0 += 128u) {
+                    uint32_t chunk = ((uint32_t)tw - tx0 < 128u) ? ((uint32_t)tw - tx0) : 128u;
+                    const uint8_t *src_pg = src_py + (tx0 << 1);
+                    uint8_t *dr = dst_row + tx0;
+                    for (uint32_t x = 0; x < chunk; x++) {
+                        uint8_t idx = src_pg[(uint32_t)iy_row[x] * stride + ix_row[x]];
+                        dr[x] = idx;
+                        used[idx] = 1;
+                    }
+                }
+            }
+            for (uint32_t bi = 0; bi < 256u; bi++) if (used[bi]) e->used_bits[bi >> 3] |= (uint8_t)(1u << (bi & 7u));
+#endif
         } else if (g_tpsm == 0x13) {
             if (!s_p8_lut_ready) init_p8_page_lut();
             uint32_t bwp = (g_tbw < 2u) ? 1u : (g_tbw >> 1);
@@ -1091,6 +1561,50 @@ static int vita_get_tex(void) {
                     s_tex_p8[ty * (uint32_t)tw + tx] = idx;
                     e->used_bits[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
                 }
+        } else if (g_tpsm == 0x14 && direct_src && direct_mode == 1) {
+            uint32_t npix = (uint32_t)tw * (uint32_t)th;
+            uint16_t used_mask = 0u;
+            uint32_t nbytes = npix >> 1;
+            for (uint32_t i = 0; i < nbytes; i++) {
+                uint8_t b = direct_src[i];
+                uint8_t lo = b & 0x0Fu, hi = b >> 4;
+                s_tex_p8[i * 2u] = lo;
+                s_tex_p8[i * 2u + 1u] = hi;
+                used_mask |= (uint16_t)((1u << lo) | (1u << hi));
+            }
+            if (npix & 1u) {
+                uint8_t lo = direct_src[nbytes] & 0x0Fu;
+                s_tex_p8[npix - 1u] = lo;
+                used_mask |= (uint16_t)(1u << lo);
+            }
+            e->used_bits[0] = (uint8_t)(used_mask & 0xFFu);
+            e->used_bits[1] = (uint8_t)(used_mask >> 8);
+#if TOA_WAVE12B_SWZ_DIRECT
+        } else if (g_tpsm == 0x14 && direct_src && direct_mode == 3) {
+            if (!s_p4_from_p16_ready) init_p4_from_p16_lut();
+            uint32_t stride = (uint32_t)tw;
+            uint16_t used_mask = 0u;
+            for (uint32_t ty = 0; ty < (uint32_t)th; ty++) {
+                uint8_t *dst_row = s_tex_p8 + ty * (uint32_t)tw;
+                const uint8_t *src_py = direct_src + ((ty >> 7) << 6) * stride;
+                const uint8_t *iy_row = s_p4_from_p16_y[ty & 127u];
+                const uint8_t *ix_row = s_p4_from_p16_xn[ty & 127u];
+                for (uint32_t tx0 = 0; tx0 < (uint32_t)tw; tx0 += 128u) {
+                    uint32_t chunk = ((uint32_t)tw - tx0 < 128u) ? ((uint32_t)tw - tx0) : 128u;
+                    const uint8_t *src_pg = src_py + tx0;
+                    uint8_t *dr = dst_row + tx0;
+                    for (uint32_t x = 0; x < chunk; x++) {
+                        uint8_t xn = ix_row[x];
+                        uint8_t b = src_pg[(uint32_t)iy_row[x] * stride + (xn >> 1)];
+                        uint8_t idx = (xn & 1u) ? (b >> 4) : (b & 0x0Fu);
+                        dr[x] = idx;
+                        used_mask |= (uint16_t)(1u << idx);
+                    }
+                }
+            }
+            e->used_bits[0] = (uint8_t)(used_mask & 0xFFu);
+            e->used_bits[1] = (uint8_t)(used_mask >> 8);
+#endif
         } else {
             /* Fast page-LUT PSMT4 (4-bit) unswizzle: avoids per-pixel addr4_nib() */
             if (!s_p4_lut_ready) init_p4_page_lut();
@@ -1133,19 +1647,65 @@ static int vita_get_tex(void) {
         if (_ru < 0 || _rp < 0) LOG("GXV_TEX_ERR tex=%d ru=%d rp=%d tbp=0x%x %dx%d\n", e->tex, _ru, _rp, g_tbp0, tw, th);
     } else {
         uint32_t mina = 255u, maxa = 0u;
-        uint32_t mw = (uint32_t)(full_w - 1), mh = (uint32_t)(full_h - 1);
-        for (uint32_t ty = 0; ty < (uint32_t)th; ty++) {
-            uint32_t sy = rgn_key ? ((use_rgn_v ? ((ty & minv) | maxv) : ty) & mh) : ty;
-            for (uint32_t tx = 0; tx < (uint32_t)tw; tx++) {
-                uint32_t sx = rgn_key ? ((use_rgn_u ? ((tx & minu) | maxu) : tx) & mw) : tx;
-                uint32_t c = 0xFFFFFFFFu;
-                if (g_tpsm == 0x00) memcpy(&c, g_vram + addr32(g_tbp0, g_tbw, sx, sy), 4);
-                else if (g_tpsm == 0x02) { uint16_t v16; memcpy(&v16, g_vram + addr16(g_tbp0, g_tbw, sx, sy), 2); c = rgba16_to_32(v16); }
+        if (g_tpsm == 0x00u && direct_src) {
+            uint32_t npix = (uint32_t)tw * (uint32_t)th;
+            const uint32_t *src32 = (const uint32_t *)direct_src;
+            for (uint32_t i = 0; i < npix; i++) {
+                uint32_t c = src32[i];
                 uint32_t a = (c >> 24) & 0xFFu;
                 a = (a >= 0x80u) ? 255u : (a << 1);
                 if (a < mina) mina = a;
                 if (a > maxa) maxa = a;
-                s_tex_tmp[ty * (uint32_t)tw + tx] = (c & 0x00FFFFFFu) | (a << 24);
+                s_tex_tmp[i] = (c & 0x00FFFFFFu) | (a << 24);
+            }
+        } else if (g_tpsm == 0x00u && rgn_key == 0ULL) {
+            if (!s_p32_lut_ready) init_p32_page_lut();
+            uint32_t bw = g_tbw ? g_tbw : 1u;
+            for (uint32_t ty = 0; ty < (uint32_t)th; ty++) {
+                uint32_t *dst_row = s_tex_tmp + ty * (uint32_t)tw;
+                const uint16_t *lut_row = s_p32_page_lut[ty & 31u];
+                uint32_t py_bw = (ty >> 5) * bw;
+                for (uint32_t tx0 = 0; tx0 < (uint32_t)tw; tx0 += 64u) {
+                    uint32_t chunk = ((uint32_t)tw - tx0 < 64u) ? ((uint32_t)tw - tx0) : 64u;
+                    uint32_t pbase = ((g_tbp0 + ((py_bw + (tx0 >> 6)) << 5)) << 8) & 0x3FFFFCu;
+                    uint32_t *dr = dst_row + tx0;
+                    if (pbase + 8192u <= 0x400000u) {
+                        const uint8_t *pg = g_vram + pbase;
+                        for (uint32_t x = 0; x < chunk; x++) {
+                            uint32_t c = *(const uint32_t *)(pg + lut_row[x]);
+                            uint32_t a = (c >> 24) & 0xFFu;
+                            a = (a >= 0x80u) ? 255u : (a << 1);
+                            if (a < mina) mina = a;
+                            if (a > maxa) maxa = a;
+                            dr[x] = (c & 0x00FFFFFFu) | (a << 24);
+                        }
+                    } else {
+                        for (uint32_t x = 0; x < chunk; x++) {
+                            uint32_t c = *(const uint32_t *)(g_vram + ((pbase + lut_row[x]) & 0x3FFFFCu));
+                            uint32_t a = (c >> 24) & 0xFFu;
+                            a = (a >= 0x80u) ? 255u : (a << 1);
+                            if (a < mina) mina = a;
+                            if (a > maxa) maxa = a;
+                            dr[x] = (c & 0x00FFFFFFu) | (a << 24);
+                        }
+                    }
+                }
+            }
+        } else {
+            uint32_t mw = (uint32_t)(full_w - 1), mh = (uint32_t)(full_h - 1);
+            for (uint32_t ty = 0; ty < (uint32_t)th; ty++) {
+                uint32_t sy = rgn_key ? ((use_rgn_v ? ((ty & minv) | maxv) : ty) & mh) : ty;
+                for (uint32_t tx = 0; tx < (uint32_t)tw; tx++) {
+                    uint32_t sx = rgn_key ? ((use_rgn_u ? ((tx & minu) | maxu) : tx) & mw) : tx;
+                    uint32_t c = 0xFFFFFFFFu;
+                    if (g_tpsm == 0x00) memcpy(&c, g_vram + addr32(g_tbp0, g_tbw, sx, sy), 4);
+                    else if (g_tpsm == 0x02) { uint16_t v16; memcpy(&v16, g_vram + addr16(g_tbp0, g_tbw, sx, sy), 2); c = rgba16_to_32(v16); }
+                    uint32_t a = (c >> 24) & 0xFFu;
+                    a = (a >= 0x80u) ? 255u : (a << 1);
+                    if (a < mina) mina = a;
+                    if (a > maxa) maxa = a;
+                    s_tex_tmp[ty * (uint32_t)tw + tx] = (c & 0x00FFFFFFu) | (a << 24);
+                }
             }
         }
         e->has_trans = (uint8_t)(mina < 240u); e->min_a = (uint8_t)mina; e->max_a = (uint8_t)maxa;
@@ -1158,7 +1718,7 @@ tex_done:
     e->thash = thash; e->chash = chash; e->rgn_key = rgn_key;
     e->age = ++s_vtex_age; e->frame = cur_fno;
     if (thash) seen_thash_add(thash);
-    vtex_cache_store(e->tex, e->has_trans, e->min_a, e->max_a);
+    vtex_cache_store(e->tex, e->has_trans, e->min_a, e->max_a, &e->frame);
     PROF_ADD(s_us_tex, t0);
     return e->tex;
 }
@@ -1540,7 +2100,11 @@ static uint32_t s_up_big_kb = 0, s_up_big_dbp = 0, s_up_big_dbw = 0, s_up_big_dp
 static uint32_t s_up_big_dx = 0, s_up_big_dy = 0, s_up_big_rw = 0, s_up_big_rh = 0, s_up_big_nqw = 0;
 #endif
 #ifndef HLE_HOST
+#if TOA_WAVE12B_PEND_1024
+#define PEND_UP_MAX    1024u
+#else
 #define PEND_UP_MAX    512u
+#endif
 #define PEND_BUF_BYTES (4u << 20)
 static inline int in_hle_ram(const void *p, size_t nb) {
     uintptr_t a = (uintptr_t)p, lo = (uintptr_t)hle_ram;
@@ -1550,12 +2114,45 @@ typedef struct {
     uint32_t dbp, dbw, dpsm, rrw, rrh, nb, off, nbytes;
     uint64_t hash;
     const uint8_t *ptr;
+#if TOA_WAVE19_SAFE_ZC
+    const uint8_t *zc_key;
+#endif
     uint8_t  dead, is_clut;
 } PendUp;
 static PendUp   s_pend_up[PEND_UP_MAX];
 static uint32_t s_pend_cnt = 0;
 static uint8_t *s_pend_buf = NULL;
 static uint32_t s_pend_top = 0;
+#if TOA_WAVE17_PEND_FAST
+static uint64_t s_pend_page_mask[8];
+static uint32_t s_pend_live = 0;
+static inline void pend_mask_set(uint32_t dbp, uint32_t nb) {
+    uint32_t p0 = (dbp >> 5) & 511u;
+    uint32_t p1 = (dbp + (nb ? nb - 1u : 0u)) >> 5;
+    if (p1 >= 512u) p1 = 511u;
+    for (uint32_t p = p0; p <= p1; p++) s_pend_page_mask[p >> 6] |= (1ULL << (p & 63u));
+}
+static inline int pend_mask_test_range(uint32_t lo, uint32_t hi) {
+    if (!s_pend_live) return 0;
+    if (hi > 16384u) return 1;
+    uint32_t p0 = (lo >> 5) & 511u;
+    uint32_t p1 = ((hi > lo) ? (hi - 1u) : lo) >> 5;
+    if (p1 >= 512u) p1 = 511u;
+    uint32_t w0 = p0 >> 6, w1 = p1 >> 6;
+    if (w0 == w1) {
+        uint64_t m = (~0ULL << (p0 & 63u)) & (~0ULL >> (63u - (p1 & 63u)));
+        return (s_pend_page_mask[w0] & m) != 0ULL;
+    }
+    if (s_pend_page_mask[w0] & (~0ULL << (p0 & 63u))) return 1;
+    for (uint32_t w = w0 + 1u; w < w1; w++) if (s_pend_page_mask[w]) return 1;
+    return (s_pend_page_mask[w1] & (~0ULL >> (63u - (p1 & 63u)))) != 0ULL;
+}
+static inline int pend_mask_test_blk(uint32_t bp) {
+    if (!s_pend_live) return 0;
+    uint32_t p = (bp >> 5) & 511u;
+    return (s_pend_page_mask[p >> 6] & (1ULL << (p & 63u))) != 0ULL;
+}
+#endif
 
 static void gs_swizzle_full(const uint8_t *p, uint32_t nbytes,
                             uint32_t dbp, uint32_t dbw, uint32_t dpsm,
@@ -1590,11 +2187,41 @@ static void gs_swizzle_full(const uint8_t *p, uint32_t nbytes,
             if (trx_x >= rrw) { trx_x = 0; trx_y++; }
         }
     } else if (dpsm == 0x02) {
+#if TOA_WAVE12B_P16_LUT
+        if (!s_p16_lut_ready) init_p16_page_lut();
+        uint32_t bw = dbw ? dbw : 1u;
+        uint32_t npix = nbytes >> 1;
+        const uint16_t *src16 = (const uint16_t *)p;
+        while (npix > 0u && trx_y < rrh) {
+            uint32_t py_bw = (trx_y >> 6) * bw;
+            const uint16_t *lut = s_p16_page_lut[trx_y & 63u];
+            uint32_t row_rem = rrw - trx_x;
+            uint32_t row_take = (npix < row_rem) ? npix : row_rem;
+            uint32_t xx = trx_x, rem = row_take;
+            while (rem > 0u) {
+                uint32_t xoff = xx & 63u;
+                uint32_t chunk = 64u - xoff;
+                if (chunk > rem) chunk = rem;
+                uint32_t pbase = ((dbp + ((py_bw + (xx >> 6)) << 5)) << 8) & 0x3FFFFEu;
+                const uint16_t *lp = lut + xoff;
+                if (pbase + 8192u <= 0x400000u) {
+                    uint8_t *pg = g_vram + pbase;
+                    for (uint32_t k = 0; k < chunk; k++) *(uint16_t *)(pg + lp[k]) = src16[k];
+                } else {
+                    for (uint32_t k = 0; k < chunk; k++) *(uint16_t *)(g_vram + ((pbase + lp[k]) & 0x3FFFFEu)) = src16[k];
+                }
+                src16 += chunk; xx += chunk; rem -= chunk;
+            }
+            npix -= row_take; trx_x += row_take;
+            if (trx_x >= rrw) { trx_x = 0; trx_y++; }
+        }
+#else
         for (uint32_t b = 0; b + 2 <= nbytes; b += 2) {
             if (trx_y >= rrh) break;
             *(uint16_t *)(g_vram + addr16(dbp, dbw, trx_x, trx_y)) = *(const uint16_t *)(p + b);
             if (++trx_x >= rrw) { trx_x = 0; trx_y++; }
         }
+#endif
     } else if (dpsm == 0x13) {
         if (!s_p8_lut_ready) init_p8_page_lut();
         uint32_t bwp = (dbw < 2u) ? 1u : (dbw >> 1);
@@ -1624,15 +2251,44 @@ static void gs_swizzle_full(const uint8_t *p, uint32_t nbytes,
             if (trx_x >= rrw) { trx_x = 0; trx_y++; }
         }
     } else if (dpsm == 0x14) {
-        for (uint32_t b = 0; b < nbytes; b++) {
-            for (int k = 0; k < 2; k++) {
-                if (trx_y >= rrh) break;
-                uint8_t nib = k ? (p[b] >> 4) : (p[b] & 0xF);
-                uint32_t na = addr4_nib(dbp, dbw, (int)trx_x, (int)trx_y);
-                if (na & 1) g_vram[na >> 1] = (g_vram[na >> 1] & 0x0F) | (nib << 4);
-                else        g_vram[na >> 1] = (g_vram[na >> 1] & 0xF0) | nib;
-                if (++trx_x >= rrw) { trx_x = 0; trx_y++; }
+        if (!s_p4_lut_ready) init_p4_page_lut();
+        uint32_t bwp = (dbw < 2u) ? 1u : (dbw >> 1);
+        uint32_t npix = nbytes << 1;
+        uint32_t src_idx = 0u;
+        while (npix > 0u && trx_y < rrh) {
+            uint32_t py_bwp = (trx_y >> 7) * bwp;
+            const uint16_t *lut = s_p4_page_lut[trx_y & 127u];
+            uint32_t row_rem = rrw - trx_x;
+            uint32_t row_take = (npix < row_rem) ? npix : row_rem;
+            uint32_t xx = trx_x, rem = row_take;
+            while (rem > 0u) {
+                uint32_t xoff = xx & 127u;
+                uint32_t chunk = 128u - xoff;
+                if (chunk > rem) chunk = rem;
+                uint32_t pbase = ((dbp + ((py_bwp + (xx >> 7)) << 5)) << 8) & 0x3FFFFFu;
+                const uint16_t *lp = lut + xoff;
+                if (pbase + 8192u <= 0x400000u) {
+                    uint8_t *pg = g_vram + pbase;
+                    for (uint32_t k = 0; k < chunk; k++, src_idx++) {
+                        uint8_t nib = (src_idx & 1u) ? (p[src_idx >> 1] >> 4) : (p[src_idx >> 1] & 0x0Fu);
+                        uint16_t no = lp[k];
+                        uint8_t *dst = pg + (no >> 1);
+                        if (no & 1u) *dst = (*dst & 0x0Fu) | (uint8_t)(nib << 4);
+                        else         *dst = (*dst & 0xF0u) | nib;
+                    }
+                } else {
+                    for (uint32_t k = 0; k < chunk; k++, src_idx++) {
+                        uint8_t nib = (src_idx & 1u) ? (p[src_idx >> 1] >> 4) : (p[src_idx >> 1] & 0x0Fu);
+                        uint16_t no = lp[k];
+                        uint8_t *dst = g_vram + ((pbase + (uint32_t)(no >> 1)) & 0x3FFFFFu);
+                        if (no & 1u) *dst = (*dst & 0x0Fu) | (uint8_t)(nib << 4);
+                        else         *dst = (*dst & 0xF0u) | nib;
+                    }
+                }
+                xx += chunk; rem -= chunk;
             }
+            npix -= row_take; trx_x += row_take;
+            if (trx_x >= rrw) { trx_x = 0; trx_y++; }
         }
     }
 }
@@ -1641,6 +2297,10 @@ static void flush_pending_uploads(void) {
     if (!s_pend_cnt) return;
     uint32_t cnt = s_pend_cnt;
     s_pend_cnt = 0;
+#if TOA_WAVE17_PEND_FAST
+    s_pend_live = 0;
+    memset(s_pend_page_mask, 0, sizeof(s_pend_page_mask));
+#endif
     for (uint32_t i = 0; i < cnt; i++) {
         const PendUp *u = &s_pend_up[i];
         if (u->dead) continue;
@@ -1654,22 +2314,37 @@ static void flush_pending_uploads(void) {
 static void flush_pending_uploads_range(uint32_t lo, uint32_t hi) {
     if (!s_pend_cnt) return;
     if (hi > 16384u) { flush_pending_uploads(); return; }
+#if TOA_WAVE17_PEND_FAST
+    if (!pend_mask_test_range(lo, hi)) return;
+#endif
     for (uint32_t i = 0; i < s_pend_cnt; i++) {
         PendUp *u = &s_pend_up[i];
         if (u->dead) continue;
         if (u->dbp < hi && lo < u->dbp + u->nb) {
             u->dead = 1;
+#if TOA_WAVE17_PEND_FAST
+            if (s_pend_live > 0u) s_pend_live--;
+#endif
             s_up_swz++;
             s_up_swz_kb += (u->nbytes + 1023u) >> 10;
             gs_swizzle_full(u->ptr ? u->ptr : (s_pend_buf + u->off), u->nbytes, u->dbp, u->dbw, u->dpsm, u->rrw, u->rrh);
         }
     }
     while (s_pend_cnt > 0u && s_pend_up[s_pend_cnt - 1u].dead) s_pend_cnt--;
-    if (s_pend_cnt == 0u) s_pend_top = 0u;
+    if (s_pend_cnt == 0u) {
+        s_pend_top = 0u;
+#if TOA_WAVE17_PEND_FAST
+        s_pend_live = 0u;
+        memset(s_pend_page_mask, 0, sizeof(s_pend_page_mask));
+#endif
+    }
 }
 
 static void pend_upload_compact(void) {
     uint32_t dst_i = 0, dst_off = 0;
+#if TOA_WAVE17_PEND_FAST
+    memset(s_pend_page_mask, 0, sizeof(s_pend_page_mask));
+#endif
     for (uint32_t i = 0; i < s_pend_cnt; i++) {
         PendUp *u = &s_pend_up[i];
         if (u->dead) continue;
@@ -1680,13 +2355,67 @@ static void pend_upload_compact(void) {
             dst_off += need;
         }
         if (dst_i != i) s_pend_up[dst_i] = *u;
+#if TOA_WAVE17_PEND_FAST
+        pend_mask_set(u->dbp, u->nb);
+#endif
         dst_i++;
     }
     s_pend_cnt = dst_i;
     s_pend_top = dst_off;
+#if TOA_WAVE17_PEND_FAST
+    s_pend_live = dst_i;
+#endif
 }
 
+#if TOA_WAVE17_PEND_FAST
+static void pend_flush_oldest(uint32_t max_flush) {
+    uint32_t flushed = 0;
+    for (uint32_t i = 0; i < s_pend_cnt && flushed < max_flush; i++) {
+        PendUp *u = &s_pend_up[i];
+        if (u->dead) continue;
+        u->dead = 1;
+        if (s_pend_live > 0u) s_pend_live--;
+        s_up_swz++;
+        s_up_swz_kb += (u->nbytes + 1023u) >> 10;
+        gs_swizzle_full(u->ptr ? u->ptr : (s_pend_buf + u->off), u->nbytes, u->dbp, u->dbw, u->dpsm, u->rrw, u->rrh);
+        flushed++;
+    }
+    pend_upload_compact();
+}
+#endif
+#if TOA_WAVE19_SAFE_ZC
+static void pend_snapshot_zc(void) {
+    if (!s_pend_cnt || !s_pend_buf) return;
+    int any_zc = 0;
+    for (uint32_t i = 0; i < s_pend_cnt; i++) {
+        if (!s_pend_up[i].dead && s_pend_up[i].ptr) { any_zc = 1; break; }
+    }
+    if (!any_zc) return;
+    for (uint32_t i = 0; i < s_pend_cnt; i++) {
+        PendUp *u = &s_pend_up[i];
+        if (u->dead || !u->ptr) continue;
+        uint32_t need = (u->nbytes + 15u) & ~15u;
+        if (s_pend_top + need > PEND_BUF_BYTES) {
+            pend_upload_compact();
+            if (s_pend_top + need > PEND_BUF_BYTES) {
+                flush_pending_uploads();
+                return;
+            }
+            i = 0xFFFFFFFFu;
+            continue;
+        }
+        u->off = s_pend_top;
+        memcpy(s_pend_buf + u->off, u->ptr, u->nbytes);
+        s_pend_top += need;
+        u->ptr = NULL;
+    }
+}
+#endif
+
 static uint64_t pend_lookup_hash(uint32_t bp, uint32_t is_clut) {
+#if TOA_WAVE17_PEND_FAST
+    if (!pend_mask_test_blk(bp)) return 0ULL;
+#endif
     for (int i = (int)s_pend_cnt - 1; i >= 0; i--) {
         const PendUp *u = &s_pend_up[i];
         if (u->dead) continue;
@@ -1699,6 +2428,101 @@ static uint64_t pend_lookup_hash(uint32_t bp, uint32_t is_clut) {
     return 0ULL;
 }
 
+static uint32_t pend_get_cnt(void) { return s_pend_cnt; }
+static void pend_debug_match(uint32_t bp, uint32_t span, uint32_t *odpsm, uint32_t *odbw, uint32_t *orrw, uint32_t *orrh) {
+    uint32_t hi = bp + span;
+    for (int i = (int)s_pend_cnt - 1; i >= 0; i--) {
+        const PendUp *u = &s_pend_up[i];
+        if (u->dead) continue;
+        if (u->dbp < hi && bp < u->dbp + u->nb) {
+            *odpsm = u->dpsm; *odbw = u->dbw; *orrw = u->rrw; *orrh = u->rrh;
+            return;
+        }
+    }
+}
+static const uint8_t *pend_lookup_direct(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t w, uint32_t h, uint32_t span, uint32_t min_bytes, int *out_mode, const uint8_t **out_zc_ptr, uint32_t *out_nbytes, uint64_t *out_hash) {
+    uint32_t hi = bp + span;
+    if (out_mode) *out_mode = 0;
+    if (out_zc_ptr) *out_zc_ptr = NULL;
+    if (out_nbytes) *out_nbytes = 0u;
+    if (out_hash) *out_hash = 0ULL;
+#if TOA_WAVE17_PEND_FAST
+    if (!pend_mask_test_range(bp, hi)) return NULL;
+#endif
+    for (int i = (int)s_pend_cnt - 1; i >= 0; i--) {
+        const PendUp *u = &s_pend_up[i];
+        if (u->dead) continue;
+        if (u->dbp < hi && bp < u->dbp + u->nb) {
+            if (!u->is_clut && u->dbp == bp) {
+#if TOA_WAVE19_SAFE_ZC
+                const uint8_t *zck = u->zc_key;
+#else
+                const uint8_t *zck = u->ptr;
+#endif
+                if (u->dbw == bw && u->dpsm == psm && u->rrw == w && u->rrh == h && u->nbytes >= min_bytes) {
+                    if (out_mode) *out_mode = 1;
+                    if (out_zc_ptr) *out_zc_ptr = zck;
+                    if (out_nbytes) *out_nbytes = u->nbytes;
+                    if (out_hash) *out_hash = u->hash;
+                    return u->ptr ? u->ptr : (s_pend_buf + u->off);
+                }
+#if TOA_WAVE12B_SWZ_DIRECT
+                uint32_t bwp = (bw < 2u) ? 1u : (bw >> 1);
+                uint32_t ubw = u->dbw ? u->dbw : 1u;
+#if TOA_WAVE19_SAFE_ZC
+                int bwp_ok = (bwp >= (w >> 7));
+#else
+                int bwp_ok = 1;
+#endif
+#if TOA_WAVE13_SUBPAGE_SWZ
+                if (psm == 0x13u && u->dpsm == 0x00u && ubw == bwp && bwp_ok &&
+                    w >= 16u && h >= 16u && (w & 15u) == 0u && (h & 15u) == 0u &&
+                    (w <= 128u || (w & 127u) == 0u) && (h <= 64u || (h & 63u) == 0u) &&
+                    u->rrw == (w >> 1) && u->rrh == (h >> 1) && u->nbytes >= min_bytes) {
+                    if (out_mode) *out_mode = 2;
+                    if (out_zc_ptr) *out_zc_ptr = zck;
+                    if (out_nbytes) *out_nbytes = u->nbytes;
+                    if (out_hash) *out_hash = u->hash;
+                    return u->ptr ? u->ptr : (s_pend_buf + u->off);
+                }
+                if (psm == 0x14u && u->dpsm == 0x02u && ubw == bwp && bwp_ok &&
+                    w >= 32u && h >= 16u && (w & 31u) == 0u && (h & 15u) == 0u &&
+                    (w <= 128u || (w & 127u) == 0u) && (h <= 128u || (h & 127u) == 0u) &&
+                    u->rrw == (w >> 1) && u->rrh == (h >> 1) && u->nbytes >= min_bytes) {
+                    if (out_mode) *out_mode = 3;
+                    if (out_zc_ptr) *out_zc_ptr = zck;
+                    if (out_nbytes) *out_nbytes = u->nbytes;
+                    if (out_hash) *out_hash = u->hash;
+                    return u->ptr ? u->ptr : (s_pend_buf + u->off);
+                }
+#else
+                if (psm == 0x13u && u->dpsm == 0x00u && ubw == bwp && bwp_ok &&
+                    (w & 127u) == 0u && (h & 63u) == 0u &&
+                    u->rrw == (w >> 1) && u->rrh == (h >> 1) && u->nbytes >= min_bytes) {
+                    if (out_mode) *out_mode = 2;
+                    if (out_zc_ptr) *out_zc_ptr = zck;
+                    if (out_nbytes) *out_nbytes = u->nbytes;
+                    if (out_hash) *out_hash = u->hash;
+                    return u->ptr ? u->ptr : (s_pend_buf + u->off);
+                }
+                if (psm == 0x14u && u->dpsm == 0x02u && ubw == bwp && bwp_ok &&
+                    (w & 127u) == 0u && (h & 127u) == 0u &&
+                    u->rrw == (w >> 1) && u->rrh == (h >> 1) && u->nbytes >= min_bytes) {
+                    if (out_mode) *out_mode = 3;
+                    if (out_zc_ptr) *out_zc_ptr = zck;
+                    if (out_nbytes) *out_nbytes = u->nbytes;
+                    if (out_hash) *out_hash = u->hash;
+                    return u->ptr ? u->ptr : (s_pend_buf + u->off);
+                }
+#endif
+#endif
+            }
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
 static int pend_upload_enqueue(const uint8_t *p, uint32_t full_bytes, uint32_t nb, uint64_t hash, uint8_t is_clut) {
     if (full_bytes == 0u || full_bytes > PEND_BUF_BYTES) return 0;
     if (!s_pend_buf) {
@@ -1706,17 +2530,39 @@ static int pend_upload_enqueue(const uint8_t *p, uint32_t full_bytes, uint32_t n
         if (!s_pend_buf) return 0;
     }
     uint32_t end_blk = g_dbp + nb;
+#if TOA_WAVE17_PEND_FAST
+    if (pend_mask_test_range(g_dbp, end_blk)) {
+        for (uint32_t i = 0; i < s_pend_cnt; i++) {
+            if (!s_pend_up[i].dead && s_pend_up[i].dbp >= g_dbp && (s_pend_up[i].dbp + s_pend_up[i].nb) <= end_blk) {
+                s_pend_up[i].dead = 1;
+                if (s_pend_live > 0u) s_pend_live--;
+            }
+        }
+    }
+    if (s_pend_cnt >= 64u && (s_pend_live * 2u < s_pend_cnt)) pend_upload_compact();
+#else
     for (uint32_t i = 0; i < s_pend_cnt; i++) {
         if (!s_pend_up[i].dead && s_pend_up[i].dbp >= g_dbp && (s_pend_up[i].dbp + s_pend_up[i].nb) <= end_blk) {
             s_pend_up[i].dead = 1;
         }
     }
+#endif
+#if TOA_WAVE22_SAFE_PEND_COPY
+    uint32_t aligned_b = (full_bytes + 15u) & ~15u;
+    int zc = (full_bytes <= 131072u && s_pend_top + aligned_b <= (512u << 10)) ? 0 : in_hle_ram(p, full_bytes);
+#else
     int zc = in_hle_ram(p, full_bytes);
+#endif
     uint32_t need = zc ? 0u : ((full_bytes + 15u) & ~15u);
     if (s_pend_cnt >= PEND_UP_MAX || (!zc && s_pend_top + need > PEND_BUF_BYTES)) {
         pend_upload_compact();
         if (s_pend_cnt >= PEND_UP_MAX || (!zc && s_pend_top + need > PEND_BUF_BYTES)) {
+#if TOA_WAVE17_PEND_FAST
+            if (!zc && s_pend_top + need > PEND_BUF_BYTES) flush_pending_uploads();
+            else pend_flush_oldest(256u);
+#else
             flush_pending_uploads();
+#endif
         }
     }
     uint32_t off = 0xFFFFFFFFu;
@@ -1730,6 +2576,13 @@ static int pend_upload_enqueue(const uint8_t *p, uint32_t full_bytes, uint32_t n
     u->dbp = g_dbp; u->dbw = g_dbw; u->dpsm = g_dpsm;
     u->rrw = g_rrw; u->rrh = g_rrh; u->nb = nb;
     u->off = off; u->nbytes = full_bytes; u->hash = hash; u->ptr = zc ? p : NULL; u->dead = 0; u->is_clut = is_clut;
+#if TOA_WAVE19_SAFE_ZC
+    u->zc_key = zc ? p : NULL;
+#endif
+#if TOA_WAVE17_PEND_FAST
+    s_pend_live++;
+    pend_mask_set(g_dbp, nb);
+#endif
     return 1;
 }
 #endif
@@ -2041,11 +2894,13 @@ static uint8_t *gfx_ring_reserve(uint32_t ch, uint32_t nbytes, uint32_t *out_nex
             uint32_t rd2 = s_ring_rd;
             uint32_t used2 = (wr >= rd2) ? (wr - rd2) : (GFX_RING_BYTES - rd2 + wr);
             if (used2 <= (8192u << 10)) { s_c0_sleeping = 0; continue; }
+            uint32_t _wk = hle_where; hle_where = 0xF0000022u;
             uint64_t tw0 = sceKernelGetProcessTimeWide();
             SceUInt to = 1000;
             sceKernelWaitSema(s_sema_space, 1, &to);
             s_c0_sleeping = 0;
             s_us_c0stall += sceKernelGetProcessTimeWide() - tw0;
+            hle_where = _wk;
             continue;
         }
         if (wr >= rd) {
@@ -2072,17 +2927,35 @@ static uint8_t *gfx_ring_reserve(uint32_t ch, uint32_t nbytes, uint32_t *out_nex
         }
         s_c0_sleeping = 1; __sync_synchronize();
         if (s_ring_rd != rd) { s_c0_sleeping = 0; continue; }
+        uint32_t _wk = hle_where; hle_where = 0xF0000022u;
         uint64_t tw0 = sceKernelGetProcessTimeWide();
         SceUInt to = 1000;
         sceKernelWaitSema(s_sema_space, 1, &to);
         s_c0_sleeping = 0;
         s_us_c0stall += sceKernelGetProcessTimeWide() - tw0;
+        hle_where = _wk;
     }
 }
-/* Pass 31: Vita libc ARM ldmia/stmia memcpy beats sceDmacMemcpy by -6.5ms on Core 0 */
+/* Pass 31 + Wave 14B: inline small-block fast path (8..64B) avoids libc memcpy PLT overhead */
 static inline void dma_memcpy_fast(void *dst_v, const void *src_v, uint32_t nb) {
-    if (nb == 8u) { uint64_t v; memcpy(&v, src_v, 8); memcpy(dst_v, &v, 8); }
-    else if (nb) memcpy(dst_v, src_v, nb);
+#if TOA_WAVE14_DMA_FAST
+    if (nb <= 64u) {
+        uint8_t *d = (uint8_t *)dst_v;
+        const uint8_t *s = (const uint8_t *)src_v;
+        while (nb >= 16u) {
+            uint64_t v0, v1;
+            memcpy(&v0, s, 8); memcpy(&v1, s + 8, 8);
+            memcpy(d, &v0, 8); memcpy(d + 8, &v1, 8);
+            d += 16; s += 16; nb -= 16u;
+        }
+        if (nb >= 8u) { uint64_t v0; memcpy(&v0, s, 8); memcpy(d, &v0, 8); d += 8; s += 8; nb -= 8u; }
+        if (nb) memcpy(d, s, nb);
+        return;
+    }
+#else
+    if (nb == 8u) { uint64_t v; memcpy(&v, src_v, 8); memcpy(dst_v, &v, 8); return; }
+#endif
+    if (nb) memcpy(dst_v, src_v, nb);
 }
 /* Pass 29: true 1-frame double-buffer fence (triggered once per GS_DISPFB2 flip) */
 static volatile uint32_t s_frm_prod = 0, s_frm_cons = 0;
@@ -2098,11 +2971,13 @@ void toa_gfx_frame_fence(void) {
     while ((uint32_t)(s_frm_prod - s_frm_cons) > 1u) {
         s_c0_sleeping = 1; __sync_synchronize();
         if ((uint32_t)(s_frm_prod - s_frm_cons) <= 1u) { s_c0_sleeping = 0; break; }
+        uint32_t _wk = hle_where; hle_where = 0xF0000023u;
         uint64_t tw0 = sceKernelGetProcessTimeWide();
         SceUInt to = 1000;
         sceKernelWaitSema(s_sema_space, 1, &to);
         s_c0_sleeping = 0;
         s_us_c0stall += sceKernelGetProcessTimeWide() - tw0;
+        hle_where = _wk;
     }
 }
 /* Drain Core 1 worker completely before Core 0 takes exclusive ownership of GXM (e.g. FMV playback) */
@@ -2128,7 +3003,64 @@ static void gfx_ring_push(uint32_t ch, const void *src, uint32_t nbytes) {
     gfx_ring_commit(next_wr);
 }
 
+#if TOA_WAVE22_AUTO_VOL_ZC
+typedef struct { uint32_t nb; uint32_t off; uint32_t sig; } GfxSegDesc;
+static volatile uint8_t s_vol_page[512]; /* 1 byte per 64KB page of 32MB hle_ram */
+static uint32_t s_vol_page_hits = 0u;
+static inline uint32_t zc_sig3(const uint8_t *p, uint32_t nb) {
+    uint32_t a = 0u, b = 0u, c = 0u;
+    if (nb >= 4u) {
+        memcpy(&a, p, 4);
+        memcpy(&b, p + ((nb >> 1) & ~3u), 4);
+        memcpy(&c, p + (nb - 4u), 4);
+    }
+    return a ^ (b * 2654435761u) ^ (c * 2246822519u);
+}
+static inline int zc_pages_clean(uint32_t off, uint32_t nb) {
+    uint32_t p0 = off >> 16;
+    uint32_t p1 = (off + nb - 1u) >> 16;
+    if (p1 >= 512u) return 0;
+    for (uint32_t p = p0; p <= p1; p++) {
+        if (s_vol_page[p]) return 0;
+    }
+    return 1;
+}
+static void zc_mark_volatile(uint32_t off, uint32_t nb, uint32_t base_ch, uint32_t s0, uint32_t s1) {
+    uint32_t p0 = off >> 16;
+    uint32_t p1 = (off + nb - 1u) >> 16;
+    if (p1 >= 512u) p1 = 511u;
+#if TOA_WAVE22_AUTO_VOL_COALESCE
+    uint32_t lo = (p0 > 16u) ? (p0 - 16u) : 0u;
+    uint32_t hi = (p1 + 16u < 512u) ? (p1 + 16u) : 511u;
+    uint32_t span_lo = p0, span_hi = p1;
+    int near_vol = 0;
+    for (uint32_t p = lo; p <= hi; p++) {
+        if (p >= p0 && p <= p1) continue;
+        if (s_vol_page[p]) {
+            near_vol = 1;
+            if (p < span_lo) span_lo = p;
+            if (p > span_hi) span_hi = p;
+        }
+    }
+    if (near_vol) {
+        p0 = (span_lo > 4u) ? (span_lo - 4u) : 0u;
+        p1 = (span_hi + 4u < 512u) ? (span_hi + 4u) : 511u;
+    }
+#endif
+    int newly = 0;
+    for (uint32_t p = p0; p <= p1; p++) {
+        if (!s_vol_page[p]) { s_vol_page[p] = 1u; newly = 1; }
+    }
+    if (newly) {
+        s_vol_page_hits++;
+        if (s_vol_page_hits <= 32u) {
+            LOG("ZC_VOLATILE_PAGE #%u ch=%u p=0x%03x..0x%03x off=0x%07x nb=%u sig=%08x->%08x\n", s_vol_page_hits, base_ch, p0, p1, off, nb, s0, s1);
+        }
+    }
+}
+#else
 typedef struct { uint32_t nb; uint32_t off; } GfxSegDesc;
+#endif
 static uint8_t *s_c1_buf = NULL;
 static size_t s_c1_cap = 0;
 static uint32_t s_gif_img_rem = 0;
@@ -2169,10 +3101,10 @@ static void parse_seg_stream(uint32_t base_ch, const uint8_t *payload, uint32_t 
     if (nbytes < 8u) return;
     uint32_t seg_n, tot_b;
     memcpy(&seg_n, payload, 4); memcpy(&tot_b, payload + 4, 4);
-    if (!tot_b || 8u + seg_n * 8u > nbytes) return;
+    if (!tot_b || 8u + seg_n * (uint32_t)sizeof(GfxSegDesc) > nbytes) return;
     P1_T0(_p1ss);
     const GfxSegDesc *descs = (const GfxSegDesc *)(payload + 8u);
-    const uint8_t *inl = payload + 8u + seg_n * 8u;
+    const uint8_t *inl = payload + 8u + seg_n * (uint32_t)sizeof(GfxSegDesc);
     s_gif_img_rem = 0;
     s_vif_cl = 1; s_vif_wl = 1; s_vif_direct_rem = 0; s_vif_tail_n = 0;
     for (uint32_t i = 0; i < seg_n; i++) {
@@ -2180,6 +3112,12 @@ static void parse_seg_stream(uint32_t base_ch, const uint8_t *payload, uint32_t 
         const uint8_t *src = (off == 0xFFFFFFFFu) ? inl : (hle_ram + off);
         if (off == 0xFFFFFFFFu) inl += nb;
         if (!nb) continue;
+#if TOA_WAVE22_AUTO_VOL_ZC
+        if (off != 0xFFFFFFFFu && nb >= 4u) {
+            uint32_t s1 = zc_sig3(src, nb);
+            if (s1 != descs[i].sig) zc_mark_volatile(off, nb, base_ch, descs[i].sig, s1);
+        }
+#endif
         if (base_ch == 2u) {
             parse_gif(src, nb >> 4);
         } else if (base_ch == 1u) {
@@ -2199,11 +3137,19 @@ static void parse_seg_stream(uint32_t base_ch, const uint8_t *payload, uint32_t 
                 }
                 uint32_t tn = s_vif_tail_n;
                 s_vif_tail_n = 0;
+                P1_T0(_p1cb);
                 memcpy(s_c1_buf, s_vif_tail, tn * 4u);
                 memcpy(s_c1_buf + tn * 4u, src, nb);
+                P1_ADD(s_p1_c1b, _p1cb);
                 parse_vif1((const uint32_t *)s_c1_buf, tn + nw);
             }
         }
+#if TOA_WAVE22_AUTO_VOL_ZC
+        if (off != 0xFFFFFFFFu && nb >= 4u) {
+            uint32_t s2 = zc_sig3(src, nb);
+            if (s2 != descs[i].sig) zc_mark_volatile(off, nb, base_ch, descs[i].sig, s2);
+        }
+#endif
     }
     if (base_ch == 1u) {
         vif1_flush_ring_ptrs();
@@ -2239,6 +3185,22 @@ static int gfx_worker_thread(SceSize args, void *argp) {
         lay.col_off = 20;
         s_v3d_layout = gxv3d_layout(&lay);
         s_v3d_ready = (s_v3d_layout >= 0);
+#if TOA_GPU_SKIN4
+        if (s_v3d_ready && s_gxv_sh.v3d_skin4 && gxv3d_init_skin4(s_gxv_sh.v3d_skin4) == 0) {
+            Gxv3dLayout slay;
+            memset(&slay, 0, sizeof(slay));
+            slay.stride    = (uint16_t)sizeof(ToaV3dSkin4);
+            slay.pos_fmt   = GXV3D_F32; slay.pos_off = 0;  slay.pos_scale = 1.0f;
+            slay.uv_fmt    = GXV3D_F32; slay.uv_off  = 12; slay.uv_scale  = 1.0f;
+            slay.col_off   = 0xFF;
+            slay.nrm_fmt   = GXV3D_S8;  slay.nrm_off = 20; slay.nrm_scale = 1.0f / 127.0f;
+            slay.idx_off   = 24;
+            slay.w_fmt     = GXV3D_U8;  slay.w_off   = 28; slay.w_count   = 4; slay.w_scale = 1.0f / 255.0f;
+            s_v3d_skin4_layout = gxv3d_layout(&slay);
+            s_v3d_skin4_ready = (s_v3d_skin4_layout >= 0);
+            LOG("GXV3D: skin4 init ok layout=%d\n", s_v3d_skin4_layout);
+        }
+#endif
         { extern void toa_init_strip_lut_once(void); toa_init_strip_lut_once(); }
         LOG("GXV3D: init ok layout=%d\n", s_v3d_layout);
     } else {
@@ -2259,6 +3221,13 @@ static int gfx_worker_thread(SceSize args, void *argp) {
         uint32_t rd = s_ring_rd;
         uint32_t wr = s_ring_wr;
         if (rd == wr) {
+#if TOA_WAVE10_C1_SPIN
+            for (int _sp = 0; _sp < 1024; _sp++) {
+                if (s_ring_rd != s_ring_wr) break;
+                __asm__ volatile("yield");
+            }
+            if (s_ring_rd != s_ring_wr) continue;
+#endif
             s_c1_sleeping = 1;
             __sync_synchronize();
             if (s_ring_rd != s_ring_wr) { s_c1_sleeping = 0; continue; }
@@ -2300,7 +3269,9 @@ static int gfx_worker_thread(SceSize args, void *argp) {
             parse_seg_stream(1u, payload, nbytes);
             if (!s_p3_masked && s_p3_active) p3_drain_all();
         } else if (ch == 7u) {
-            /* Pass 30: no mid-frame j3d_flush() (CNT/NEXT are copied safely into ring); keeps 1-frame input fence */
+#if TOA_WAVE21_FENCE_FLUSH
+            j3d_flush();
+#endif
             __sync_synchronize();
             s_frm_cons++;
             __sync_synchronize();
@@ -2428,8 +3399,11 @@ static void vita_present_frame(void) {
         s_shot_wire_pend--;
         s_shot_dbg_cnt = 0;
     }
-    for (int _di = 0; _di < s_defer_tex_n; _di++) { if (s_vt_tex == s_defer_tex[_di]) s_vt_tex = 0; gxv_tex_destroy(s_defer_tex[_di]); }
+    for (int _di = 0; _di < s_defer_tex_n; _di++) { if (s_vt_tex == s_defer_tex[_di]) { s_vt_tex = 0; s_vt_frame_ptr = NULL; } gxv_tex_destroy(s_defer_tex[_di]); }
     s_defer_tex_n = 0;
+#if TOA_WAVE19_SAFE_ZC
+    pend_snapshot_zc();
+#endif
     {
         extern volatile int g_toa_overlay_open;
         extern void toa_overlay_tick(void);
@@ -2483,12 +3457,14 @@ static void vita_present_frame(void) {
                 s_pace_hf0 = hf;
             } else {
                 int _waits = 0;
+                uint32_t _wk = hle_where; hle_where = 0xF0000024u;
                 while (real_us + 4000ULL < ps2_us && _waits < 4) {
                     sceDisplayWaitVblankStart();
                     now_p = sceKernelGetProcessTimeWide();
                     real_us = now_p - s_pace_t0;
                     _waits++;
                 }
+                hle_where = _wk;
             }
         }
     }
@@ -2522,15 +3498,55 @@ static void vita_present_frame(void) {
                     d_beg / 1000u, d_end / 1000u, d_dq / 1000u, d_gtx / 1000u,
                     (unsigned)s_p1_vif, (unsigned)s_p1_gif, (unsigned)s_p1_up, (unsigned)s_p1_cull, (unsigned)s_p1_enq, (unsigned)s_p1_tex,
                     (unsigned)s_p1_emit, (unsigned)s_p1_c2w, (unsigned)s_p1_steal, (unsigned)s_p2_stat, (unsigned)s_p2_skin);
+                if (s_tex_miss >= 100u) {
+#if TOA_WAVE17_SRC_TEX_CACHE
+                    LOG("TEX_MISS f=%d tot=%u m0=%u p8=%u p4=%u p32=%u oth=%u rgn=%u evsf=%u rec=%u dir=%u dsrc=%u/%u/%u pcnt=%u\n",
+                        g_frame_no, s_tex_miss, s_tex_miss_m0, s_tm_p8, s_tm_p4, s_tm_p32, s_tm_oth,
+                        s_tm_rgn, s_tm_evsf, s_tm_recreate, s_tm_direct, s_dsrc_hits, s_dsrc_cs, s_dsrc_miss, s_pend_cnt);
+#else
+                    LOG("TEX_MISS f=%d tot=%u m0=%u p8=%u p4=%u p32=%u oth=%u rgn=%u evsf=%u rec=%u dir=%u\n",
+                        g_frame_no, s_tex_miss, s_tex_miss_m0, s_tm_p8, s_tm_p4, s_tm_p32, s_tm_oth,
+                        s_tm_rgn, s_tm_evsf, s_tm_recreate, s_tm_direct);
+#endif
+                }
+                if (s_p1_vif >= 25000u) {
+                    LOG("P1_BREAK f=%d vif=%u mpg47=%u p3=%u vum=%u tail=%u c1b=%u c2s=%u nseg=%u tvh=%u tvc=%u\n",
+                        g_frame_no, (unsigned)s_p1_vif, (unsigned)s_p1_mpg47, (unsigned)s_p1_p3,
+                        (unsigned)s_p1_vum, (unsigned)s_p1_tail, (unsigned)s_p1_c1b, (unsigned)s_p1_c2s,
+                        s_p1_nseg, s_p1_tvh, s_p1_tvc);
+                }
+#if TOA_WAVE14_C0_PROF
+                {
+                    uint64_t d_sysc = hle_stat_syscalls - s_prev_sysc;
+                    uint64_t d_sw   = hle_stat_switches - s_prev_sw;
+                    uint64_t d_ic   = hle_stat_intr     - s_prev_ic;
+                    char s3[96];
+                    hle_sysc_top3_str(s3, sizeof(s3), 30u);
+                    LOG("C0_PROF f=%d dma(n=%u/f kb=%u/f zc=%u/f m0=%u/f w=%uus/f cp=%uus/f) sysc=%u/f[%s] sw=%u/f ic=%u/f\n",
+                        g_frame_no, s_dma_calls / 30u,
+                        (unsigned)(s_dma_bytes / (30u * 1024u)), (unsigned)(s_dma_zc_bytes / (30u * 1024u)),
+                        (unsigned)(s_dma_m0_bytes / (30u * 1024u)),
+                        (unsigned)(s_dma_us_walk / 30u), (unsigned)(s_dma_us_copy / 30u),
+                        (unsigned)(d_sysc / 30u), s3, (unsigned)(d_sw / 30u), (unsigned)(d_ic / 30u));
+                }
+#endif
             }
         }
         s_p30_t0 = now30;
         s_p30_gs = gs;
+        s_prev_sysc = hle_stat_syscalls; s_prev_sw = hle_stat_switches; s_prev_ic = hle_stat_intr;
         s_draws_2d = s_draws_3d = s_draws_v3d = s_frm_3d_prev = s_frm_2d_prev = 0;
         s_atest_fast_blend = s_atest_fast_opq = 0;
         s_tex_hits = s_tex_miss = s_tex_miss_m0 = s_tex_clut_swap = 0;
+        s_tm_p8 = s_tm_p4 = s_tm_p32 = s_tm_oth = s_tm_rgn = s_tm_evsf = s_tm_recreate = s_tm_direct = 0;
+#if TOA_WAVE17_SRC_TEX_CACHE
+        s_dsrc_hits = s_dsrc_cs = s_dsrc_miss = 0;
+#endif
         s_us_c0stall = s_us_c1wait = s_us_dma = 0;
+        s_dma_calls = 0; s_dma_bytes = s_dma_zc_bytes = s_dma_m0_bytes = s_dma_us_walk = s_dma_us_copy = 0;
         s_p1_up = s_p1_cull = s_p1_tex = s_p1_enq = s_p1_emit = s_p1_c2w = s_p1_vif = s_p1_gif = s_p2_stat = s_p2_skin = s_p1_steal = 0;
+        s_p1_vum = s_p1_tail = s_p1_mpg47 = s_p1_p3 = s_p1_c1b = s_p1_c2s = 0;
+        s_p1_nseg = s_p1_tvh = s_p1_tvc = 0;
     }
 }
 #endif
@@ -2704,9 +3720,9 @@ static void p3_step_packet(void) {
     if (s_p3_is_seg) {
         if (s_p3_nbytes < 8u) { s_p3_active = 0; return; }
         memcpy(&seg_n, s_p3_buf, 4);
-        if (8u + seg_n * 8u > s_p3_nbytes) { s_p3_active = 0; return; }
+        if (8u + seg_n * (uint32_t)sizeof(GfxSegDesc) > s_p3_nbytes) { s_p3_active = 0; return; }
         descs = (const GfxSegDesc *)(s_p3_buf + 8u);
-        inl_base = s_p3_buf + 8u + seg_n * 8u;
+        inl_base = s_p3_buf + 8u + seg_n * (uint32_t)sizeof(GfxSegDesc);
     }
     while (s_p3_seg_i < seg_n) {
         const uint8_t *src;
@@ -2715,6 +3731,12 @@ static void p3_step_packet(void) {
             uint32_t nb = descs[s_p3_seg_i].nb;
             uint32_t off = descs[s_p3_seg_i].off;
             src = (off == 0xFFFFFFFFu) ? (inl_base + s_p3_inl_off) : (hle_ram + off);
+#if TOA_WAVE22_AUTO_VOL_ZC
+            if (off != 0xFFFFFFFFu && s_p3_qw_off == 0u && nb >= 4u) {
+                uint32_t s1 = zc_sig3(src, nb);
+                if (s1 != descs[s_p3_seg_i].sig) zc_mark_volatile(off, nb, 2u, descs[s_p3_seg_i].sig, s1);
+            }
+#endif
             nqw = nb >> 4;
             if (nqw == 0u) {
                 if (off == 0xFFFFFFFFu) s_p3_inl_off += nb;
@@ -2816,6 +3838,17 @@ static void p3_drain_all(void) {
 static uint32_t g_vu_mem[1024][4];
 #define IS_SKIN_MPG(m) ((m) == 0x5b1u || (m) == 0x789u)
 static uint32_t g_mpg_end = 0, g_dumped_mask = 0;
+#if TOA_WAVE21_VU1_UV_MAT
+static uint32_t g_mpg_uv_base = 0;
+static inline void mpg_scan_uv_base(uint32_t imm, const uint32_t *ins, uint32_t q) {
+    if (imm == 0u) g_mpg_uv_base = 0u;
+    for (uint32_t k = 0; k < q; k++) {
+        uint32_t lo = ins[k * 2u];
+        if ((lo & 0xFFE0FFFFu) == 0x018003C3u) { g_mpg_uv_base = 0x3C3u; }
+        else if ((lo & 0xFFE0FFFFu) == 0x018003BCu && g_mpg_uv_base != 0x3C3u) { g_mpg_uv_base = 0x3BCu; }
+    }
+}
+#endif
 static uint32_t g_last_pos[256][3], g_last_uv[256][2], g_last_col[256];
 static uint32_t g_last_n = 0;
 static int g_has_col = 0, g_has_skin = 0, g_has_nrm = 0;
@@ -2968,8 +4001,8 @@ typedef struct {
     uint32_t o_off, o_nv, oi_off, oi_ni;
     uint32_t oo_off, oo_nv, ooi_off, ooi_ni;
     uint32_t b_off, b_cnt;
-    uint32_t mpg_end, am;
-    uint8_t  is_skin, use_col, has_nrm, has_outline, prim_type, uv_fmt, use_tint, gpu_static, use_strip_lut;
+    uint32_t mpg_end, am, skin_lamb;
+    uint8_t  is_skin, use_col, has_nrm, has_outline, prim_type, uv_fmt, use_tint, gpu_static, gpu_skin, use_strip_lut, has_uv_mat;
     uint16_t tint_r, tint_g, tint_b, tint_a;
     GxvState st;
     float    m[4][4];
@@ -2977,6 +4010,7 @@ typedef struct {
     float    vp0, vp1, vp2;
     float    lx, ly, lz;
     float    uv_su, uv_sv;
+    float    uv_m00, uv_m01, uv_tx, uv_m10, uv_m11, uv_ty;
     const float (*pos_p)[3];
     const float (*uv_p)[2];
     const uint32_t *col_p;
@@ -3095,7 +4129,7 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
         const uint32_t *uv16 = (const uint32_t *)jb->uv_p;
         const uint32_t *colp = jb->col_p;
         const int8_t (*nrmp)[3] = jb->nrm_p;
-        int use_col = jb->use_col, has_nrm = jb->has_nrm, use_tint = jb->use_tint;
+        int use_col = jb->use_col, has_nrm = jb->has_nrm, use_tint = jb->use_tint, has_uv_mat = jb->has_uv_mat;
         int uv_is_s16 = (jb->uv_fmt == 2), has_tex = (jb->st.tex != 0);
         uint32_t am = jb->am, tr = jb->tint_r, tg = jb->tint_g, tb = jb->tint_b, ta = jb->tint_a;
         float su = jb->uv_su, sv = jb->uv_sv;
@@ -3104,7 +4138,7 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
 #define TOA_NEON_STATIC_PACK 1
 #endif
 #if TOA_GPU_STATIC_TURBO
-        if (__builtin_expect(!use_tint && !has_nrm && !uv_is_s16, 1)) {
+        if (__builtin_expect(!use_tint && !has_nrm && !uv_is_s16 && !has_uv_mat, 1)) {
             uint32_t k = 0;
 #if defined(__ARM_NEON) && TOA_NEON_STATIC_PACK
             float32x4_t vsu = vdupq_n_f32(su), vsv = vdupq_n_f32(sv);
@@ -3171,7 +4205,7 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
             }
         } else
 #if defined(__ARM_NEON) && TOA_NEON_STATIC_PACK
-        if (!use_tint && has_nrm && !uv_is_s16) {
+        if (!use_tint && has_nrm && !uv_is_s16 && !has_uv_mat) {
             float llx = jb->nm[0][0]*jb->lx + jb->nm[0][1]*jb->ly + jb->nm[0][2]*jb->lz;
             float lly = jb->nm[1][0]*jb->lx + jb->nm[1][1]*jb->ly + jb->nm[1][2]*jb->lz;
             float llz = jb->nm[2][0]*jb->lx + jb->nm[2][1]*jb->ly + jb->nm[2][2]*jb->lz;
@@ -3244,9 +4278,13 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
                 if (ll2 > 1e-8f) { float ill = fast_rsqrtf(ll2) * (1.0f / 127.0f); llx *= ill; lly *= ill; llz *= ill; }
                 else { llx = lly = llz = 0.0f; }
             }
+#ifndef TOA_NO_FX_BLACK_TO_WHITE
+#define TOA_NO_FX_BLACK_TO_WHITE 1
+#endif
+            int _allow_b2w = (use_col && has_tex && (!TOA_NO_FX_BLACK_TO_WHITE || !(jb->st.blend && !jb->st.zwrite)));
             for (uint32_t k = 0; k < n; k++) {
                 uint32_t c = use_col ? colp[k] : 0xFFFFFFFFu;
-                if (use_col && has_tex && (c & 0x00FFFFFFu) == 0u && (c & 0xFF000000u) >= 0x7F000000u) c |= 0x00FFFFFFu;
+                if (_allow_b2w && (c & 0x00FFFFFFu) == 0u && (c & 0xFF000000u) >= 0x7F000000u) c |= 0x00FFFFFFu;
                 uint32_t vc;
                 if (use_tint) {
                     uint32_t ir = ((c & 0xFFu) * tr) >> 8;
@@ -3273,7 +4311,18 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
                     }
                 }
                 float u_, v_;
-                if (__builtin_expect(uv_is_s16, 0)) {
+                if (__builtin_expect(has_uv_mat, 0)) {
+                    float ru, rv;
+                    if (__builtin_expect(uv_is_s16, 0)) {
+                        uint32_t pk = uv16[k];
+                        ru = (float)(int16_t)(pk & 0xFFFFu) * (1.0f / 4096.0f);
+                        rv = (float)(int16_t)(pk >> 16) * (1.0f / 4096.0f);
+                    } else {
+                        ru = uv[k][0]; rv = uv[k][1];
+                    }
+                    u_ = ru * jb->uv_m00 + rv * jb->uv_m01 + jb->uv_tx;
+                    v_ = ru * jb->uv_m10 + rv * jb->uv_m11 + jb->uv_ty;
+                } else if (__builtin_expect(uv_is_s16, 0)) {
                     uint32_t pk = uv16[k];
                     u_ = (float)(int16_t)(pk & 0xFFFFu) * su16;
                     v_ = (float)(int16_t)(pk >> 16) * sv16;
@@ -3324,6 +4373,128 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
         jb->oi_ni = ni;
         return;
     }
+#if TOA_GPU_SKIN4
+    if (jb->gpu_skin) {
+        jb->use_strip_lut = 0;
+        if (n < 3u) { jb->o_nv = 0; jb->oi_ni = 0; jb->oo_nv = 0; jb->ooi_ni = 0; return; }
+        ToaV3dSkin4 *dst = (ToaV3dSkin4 *)(B->out + jb->o_off);
+        uint16_t *idst = B->oidx + jb->oi_off;
+        const float (*pos)[3] = jb->pos_p;
+        const float (*uv)[2] = jb->uv_p;
+        const uint32_t *uv16 = (const uint32_t *)jb->uv_p;
+        const uint32_t *colp = jb->col_p;
+        const int8_t (*nrmp)[3] = jb->nrm_p;
+        const uint32_t (*skinp)[4] = jb->skin_p;
+        uint32_t nbones = jb->b_cnt >> 2;
+        if (nbones == 0u) nbones = 1u;
+        if (nbones > GXV3D_MAX_PALETTE) nbones = GXV3D_MAX_PALETTE;
+        int has_nrm = jb->has_nrm, uv_is_s16 = (jb->uv_fmt == 2), use_col = jb->use_col, has_uv_mat = jb->has_uv_mat;
+        float su = jb->uv_su, sv = jb->uv_sv;
+        float su16 = su * (1.0f / 4096.0f), sv16 = sv * (1.0f / 4096.0f);
+        if (use_col) {
+            uint32_t c0 = colp[0];
+            if (jb->st.tex && (c0 & 0x00FFFFFFu) == 0u && (c0 & 0xFF000000u) >= 0x7F000000u) c0 |= 0x00FFFFFFu;
+            jb->skin_lamb = c0 | jb->am;
+        } else {
+            jb->skin_lamb = 0xFFFFFFFFu | jb->am;
+        }
+        for (uint32_t k = 0; k < n; k++) {
+            dst[k].x = pos[k][0]; dst[k].y = pos[k][1]; dst[k].z = pos[k][2];
+            if (__builtin_expect(has_uv_mat, 0)) {
+                float ru, rv;
+                if (__builtin_expect(uv_is_s16, 0)) {
+                    uint32_t pk = uv16[k];
+                    ru = (float)(int16_t)(pk & 0xFFFFu) * (1.0f / 4096.0f);
+                    rv = (float)(int16_t)(pk >> 16) * (1.0f / 4096.0f);
+                } else {
+                    ru = uv[k][0]; rv = uv[k][1];
+                }
+                dst[k].u = ru * jb->uv_m00 + rv * jb->uv_m01 + jb->uv_tx;
+                dst[k].v = ru * jb->uv_m10 + rv * jb->uv_m11 + jb->uv_ty;
+            } else if (__builtin_expect(uv_is_s16, 0)) {
+                uint32_t pk = uv16[k];
+                dst[k].u = (float)(int16_t)(pk & 0xFFFFu) * su16;
+                dst[k].v = (float)(int16_t)(pk >> 16) * sv16;
+            } else {
+                dst[k].u = uv[k][0] * su;
+                dst[k].v = uv[k][1] * sv;
+            }
+            if (has_nrm) {
+                dst[k].nx = nrmp[k][0]; dst[k].ny = nrmp[k][1]; dst[k].nz = nrmp[k][2]; dst[k].pad = 0;
+            } else {
+                dst[k].nx = 0; dst[k].ny = 127; dst[k].nz = 0; dst[k].pad = 0;
+            }
+            uint32_t sw0 = skinp[k][0];
+            uint32_t s123 = skinp[k][1] | skinp[k][2] | skinp[k][3];
+            if (__builtin_expect(sw0 && !s123, 1)) {
+                uint32_t boff0 = sw0 & 0x3FCu;
+                uint32_t bi0 = (boff0 >= 4u) ? ((boff0 - 4u) >> 2) : 0u;
+                if (bi0 >= nbones) bi0 = 0u;
+                dst[k].idx[0] = (uint8_t)bi0; dst[k].idx[1] = 0u; dst[k].idx[2] = 0u; dst[k].idx[3] = 0u;
+                dst[k].w[0] = 255u; dst[k].w[1] = 0u; dst[k].w[2] = 0u; dst[k].w[3] = 0u;
+            } else if (__builtin_expect(sw0 && skinp[k][1] && !(skinp[k][2] | skinp[k][3]), 1)) {
+                uint32_t sw1 = skinp[k][1];
+                uint32_t wf0 = sw0 & 0xFFFFFC00u, boff0 = sw0 & 0x3FCu;
+                uint32_t wf1 = sw1 & 0xFFFFFC00u, boff1 = sw1 & 0x3FCu;
+                uint32_t bi0 = (boff0 >= 4u) ? ((boff0 - 4u) >> 2) : 0u;
+                uint32_t bi1 = (boff1 >= 4u) ? ((boff1 - 4u) >> 2) : 0u;
+                if (bi0 >= nbones) bi0 = 0u;
+                if (bi1 >= nbones) bi1 = 0u;
+                float wt0, wt1; memcpy(&wt0, &wf0, 4); memcpy(&wt1, &wf1, 4);
+                int iw0 = (int)(wt0 * 255.0f + 0.5f);
+                int iw1 = (int)(wt1 * 255.0f + 0.5f);
+                if (iw0 < 0) iw0 = 0; else if (iw0 > 255) iw0 = 255;
+                if (iw1 < 0) iw1 = 0; else if (iw1 > 255) iw1 = 255;
+                if (iw0 + iw1 >= 253 && iw0 + iw1 <= 257) iw1 = 255 - iw0;
+                dst[k].idx[0] = (uint8_t)bi0; dst[k].idx[1] = (uint8_t)bi1; dst[k].idx[2] = 0u; dst[k].idx[3] = 0u;
+                dst[k].w[0] = (uint8_t)iw0; dst[k].w[1] = (uint8_t)iw1; dst[k].w[2] = 0u; dst[k].w[3] = 0u;
+            } else {
+                int wsum = 0;
+                for (int b = 0; b < 4; b++) {
+                    uint32_t sw = skinp[k][b];
+                    if (!sw) { dst[k].idx[b] = 0u; dst[k].w[b] = 0u; continue; }
+                    uint32_t wf = sw & 0xFFFFFC00u, boff = sw & 0x3FCu;
+                    uint32_t bi = (boff >= 4u) ? ((boff - 4u) >> 2) : 0u;
+                    if (bi >= nbones) bi = 0u;
+                    float wt; memcpy(&wt, &wf, 4);
+                    int iw = (int)(wt * 255.0f + 0.5f);
+                    if (iw < 0) iw = 0; else if (iw > 255) iw = 255;
+                    dst[k].idx[b] = (uint8_t)bi;
+                    dst[k].w[b] = (uint8_t)iw;
+                    wsum += iw;
+                }
+                if (wsum == 0) { dst[k].idx[0] = 0u; dst[k].w[0] = 255u; }
+            }
+        }
+        uint32_t ni = 0;
+        if (jb->prim_type == 4u) {
+#if TOA_GPU_STATIC_TURBO
+            if (__builtin_expect(n <= 256u, 1)) {
+                ni = (n - 2u) * 3u;
+                jb->use_strip_lut = 1;
+            } else
+#endif
+            {
+                for (uint32_t j = 0; j + 2u < n; j++) {
+                    idst[ni++] = (uint16_t)j;
+                    if (j & 1u) { idst[ni++] = (uint16_t)(j + 2u); idst[ni++] = (uint16_t)(j + 1u); }
+                    else        { idst[ni++] = (uint16_t)(j + 1u); idst[ni++] = (uint16_t)(j + 2u); }
+                }
+            }
+        } else {
+            for (uint32_t j = 0; j + 2u < n; j += 3u) {
+                idst[ni++] = (uint16_t)j;
+                idst[ni++] = (uint16_t)(j + 1u);
+                idst[ni++] = (uint16_t)(j + 2u);
+            }
+        }
+        jb->o_nv = ni ? n : 0;
+        jb->oi_ni = ni;
+        jb->oo_nv = 0;
+        jb->ooi_ni = 0;
+        return;
+    }
+#endif
     int is_skin = jb->is_skin, use_col = jb->use_col, has_nrm = jb->has_nrm, use_tint = jb->use_tint;
     uint32_t tr = jb->tint_r, tg = jb->tint_g, tb = jb->tint_b, ta = jb->tint_a;
     uint32_t mpg_end = jb->mpg_end, am = jb->am;
@@ -3368,7 +4539,7 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
         float32x4_t vvp0 = vdupq_n_f32(vp0), vvp1 = vdupq_n_f32(vp1), vwn = vdupq_n_f32(w_near);
         float32x4_t vsu = vdupq_n_f32(su), vsv = vdupq_n_f32(sv);
         uint32_t k = 0;
-        int fast_plain = (!use_tint && !has_nrm && !uv_is_s16);
+        int fast_plain = (!use_tint && !has_nrm && !uv_is_s16 && !jb->has_uv_mat);
         for (; k + 4u <= n; k += 4u) {
             float32x4x3_t vp = vld3q_f32(&pos[k][0]);
             float32x4_t vcx = vmlaq_f32(vmlaq_f32(vmlaq_f32(m30, m00, vp.val[0]), m10, vp.val[1]), m20, vp.val[2]);
@@ -3416,7 +4587,7 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
                     continue;
                 }
                 uint32_t c = use_col ? colp[idx] : 0xFFFFFFFFu;
-                if (use_col && jb->st.tex && (c & 0x00FFFFFFu) == 0u && (c & 0xFF000000u) >= 0x7F000000u) c |= 0x00FFFFFFu;
+                if (use_col && jb->st.tex && (!TOA_NO_FX_BLACK_TO_WHITE || !(jb->st.blend && !jb->st.zwrite)) && (c & 0x00FFFFFFu) == 0u && (c & 0xFF000000u) >= 0x7F000000u) c |= 0x00FFFFFFu;
                 uint32_t vc;
                 if (use_tint) {
                     uint32_t ir = ((c & 0xFFu) * tr) >> 8;
@@ -3443,7 +4614,13 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
                     }
                 }
                 float u_, v_;
-                if (__builtin_expect(uv_is_s16, 0)) { uint32_t pk = uv16[idx]; u_ = (float)(int16_t)(pk & 0xFFFFu) * su16; v_ = (float)(int16_t)(pk >> 16) * sv16; }
+                if (__builtin_expect(jb->has_uv_mat, 0)) {
+                    float ru, rv;
+                    if (__builtin_expect(uv_is_s16, 0)) { uint32_t pk = uv16[idx]; ru = (float)(int16_t)(pk & 0xFFFFu) * (1.0f / 4096.0f); rv = (float)(int16_t)(pk >> 16) * (1.0f / 4096.0f); }
+                    else { ru = uv[idx][0]; rv = uv[idx][1]; }
+                    u_ = ru * jb->uv_m00 + rv * jb->uv_m01 + jb->uv_tx;
+                    v_ = ru * jb->uv_m10 + rv * jb->uv_m11 + jb->uv_ty;
+                } else if (__builtin_expect(uv_is_s16, 0)) { uint32_t pk = uv16[idx]; u_ = (float)(int16_t)(pk & 0xFFFFu) * su16; v_ = (float)(int16_t)(pk >> 16) * sv16; }
                 else { u_ = au[j]; v_ = av[j]; }
                 dst[idx] = (GxvVert){x, y, aiz[j], acw[j], vc, u_, v_, 1.f};
                 sx[idx] = x; sy[idx] = y;
@@ -3469,7 +4646,7 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
                 continue;
             }
             uint32_t c = use_col ? colp[k] : 0xFFFFFFFFu;
-            if (use_col && jb->st.tex && (c & 0x00FFFFFFu) == 0u && (c & 0xFF000000u) >= 0x7F000000u) c |= 0x00FFFFFFu;
+            if (use_col && jb->st.tex && (!TOA_NO_FX_BLACK_TO_WHITE || !(jb->st.blend && !jb->st.zwrite)) && (c & 0x00FFFFFFu) == 0u && (c & 0xFF000000u) >= 0x7F000000u) c |= 0x00FFFFFFu;
             uint32_t vc;
             if (use_tint) {
                 uint32_t ir = ((c & 0xFFu) * tr) >> 8;
@@ -3934,7 +5111,7 @@ static void exec_3d_run_job(J3dBuf *B, Exec3dJob *jb) {
         sx[k] = x;
         sy[k] = y;
         uint32_t c = use_col ? colp[k] : 0xFFFFFFFFu;
-        if (use_col && jb->st.tex && (c & 0x00FFFFFFu) == 0u && (c & 0xFF000000u) >= 0x7F000000u) c |= 0x00FFFFFFu;
+        if (use_col && jb->st.tex && (!TOA_NO_FX_BLACK_TO_WHITE || !(jb->st.blend && !jb->st.zwrite)) && (c & 0x00FFFFFFu) == 0u && (c & 0xFF000000u) >= 0x7F000000u) c |= 0x00FFFFFFu;
         uint32_t vc;
         if (use_tint) {
             uint32_t ir = ((c & 0xFFu) * tr) >> 8;
@@ -4143,6 +5320,10 @@ static void j3d_emit_buf(J3dBuf *B) {
     uint32_t o_ni = 0;
     int has_ost = 0;
     GxvState ost_batched;
+#if TOA_GPU_SKIN4
+    uint32_t last_bs_off = 0xFFFFFFFFu, last_bs_cnt = 0u;
+    int last_bs_h = 0;
+#endif
     /* Pass 20: emit each non-empty job directly; gxv_draw_indexed() already batches same-state draws! */
     for (uint32_t i = 0; i < nj; i++) {
         Exec3dJob *jb = &B->jobs[i];
@@ -4247,6 +5428,133 @@ static void j3d_emit_buf(J3dBuf *B) {
             i = end - 1u;
             continue;
         }
+#if TOA_GPU_SKIN4
+        if (jb->gpu_skin) {
+            if (!jb->o_nv || !jb->oi_ni) { s_3d_empty++; continue; }
+            uint32_t end = i + 1u, tot_v = jb->o_nv, tot_i = jb->oi_ni;
+            while (end < nj) {
+                Exec3dJob *jn = &B->jobs[end];
+                if (!jn->gpu_skin) break;
+                if (!jn->o_nv || !jn->oi_ni) { end++; continue; }
+                if (jn->vp0 == jb->vp0 && jn->vp1 == jb->vp1 && jn->vp2 == jb->vp2 &&
+                    jn->b_off == jb->b_off && jn->b_cnt == jb->b_cnt &&
+                    jn->has_nrm == jb->has_nrm && jn->skin_lamb == jb->skin_lamb &&
+                    jn->lx == jb->lx && jn->ly == jb->ly && jn->lz == jb->lz &&
+                    memcmp(&jn->st, &jb->st, sizeof(GxvState)) == 0 &&
+                    memcmp(jn->m, jb->m, 64) == 0 &&
+                    tot_v + jn->o_nv <= 65535u && tot_i + jn->oi_ni <= 65535u) {
+                    tot_v += jn->o_nv;
+                    tot_i += jn->oi_ni;
+                    end++;
+                } else {
+                    break;
+                }
+            }
+            if (!s_v3d_cam_valid || jb->vp0 != s_v3d_last_vp0 || jb->vp1 != s_v3d_last_vp1 ||
+                jb->vp2 != s_v3d_last_vp2 || memcmp(jb->m, s_v3d_last_m, 64) != 0) {
+                float sxs = (2.0f * jb->vp0) / 512.0f;
+                float sys = (-2.0f * jb->vp1) / 448.0f;
+                float w_near = (jb->vp2 > 65535.0f) ? (jb->vp2 * (1.0f / 65535.0f)) : 1.0f;
+                float proj[16];
+                for (int r = 0; r < 4; r++) {
+                    float m3 = jb->m[r][3];
+                    proj[4 * r + 0] = sxs * jb->m[r][0] - m3;
+                    proj[4 * r + 1] = sys * jb->m[r][1] + m3;
+                    proj[4 * r + 2] = -m3 + (r == 3 ? (2.0f * w_near) : 0.0f);
+                    proj[4 * r + 3] = m3;
+                }
+                gxv3d_set_camera(proj, 0.0f, 0.0f);
+                memcpy(s_v3d_last_m, jb->m, 64);
+                s_v3d_last_vp0 = jb->vp0;
+                s_v3d_last_vp1 = jb->vp1;
+                s_v3d_last_vp2 = jb->vp2;
+                s_v3d_cam_valid = 1;
+            }
+            if (jb->b_off != last_bs_off || jb->b_cnt != last_bs_cnt || last_bs_h <= 0) {
+                uint32_t nb = jb->b_cnt >> 2;
+                if (nb == 0u) nb = 1u;
+                if (nb > GXV3D_MAX_PALETTE) nb = GXV3D_MAX_PALETTE;
+                float b12[GXV3D_MAX_PALETTE][12];
+                const float (*sb)[4] = &B->bones[jb->b_off];
+                for (uint32_t b = 0; b < nb; b++) {
+                    const float *bm = sb[b * 4u];
+                    b12[b][0] = bm[0];  b12[b][1] = bm[1];  b12[b][2]  = bm[2];
+                    b12[b][3] = bm[4];  b12[b][4] = bm[5];  b12[b][5]  = bm[6];
+                    b12[b][6] = bm[8];  b12[b][7] = bm[9];  b12[b][8]  = bm[10];
+                    b12[b][9] = bm[12]; b12[b][10]= bm[13]; b12[b][11] = bm[14];
+                }
+                last_bs_h = gxv3d_bones(b12, nb);
+                last_bs_off = jb->b_off;
+                last_bs_cnt = jb->b_cnt;
+            }
+            int rm = 0, im = 0; unsigned voff = 0, ioff = 0;
+            ToaV3dSkin4 *v_dst = (last_bs_h > 0) ? (ToaV3dSkin4 *)gxv3d_frame_alloc(tot_v * (unsigned)sizeof(ToaV3dSkin4), &rm, &voff) : NULL;
+            uint16_t *i_dst = v_dst ? (uint16_t *)gxv3d_frame_alloc(tot_i * 2u, &im, &ioff) : NULL;
+            if (v_dst && i_dst) {
+                uint32_t v_cur = 0, i_cur = 0;
+                for (uint32_t k = i; k < end; k++) {
+                    Exec3dJob *jk = &B->jobs[k];
+                    if (!jk->o_nv || !jk->oi_ni) { s_3d_empty++; continue; }
+                    s_draws_3d++;
+                    s_draws_v3d++;
+                    memcpy(v_dst + v_cur, (const ToaV3dSkin4 *)(B->out + jk->o_off), jk->o_nv * sizeof(ToaV3dSkin4));
+#if TOA_GPU_STATIC_TURBO
+                    const uint16_t *src_i = jk->use_strip_lut ? s_strip_lut : (B->oidx + jk->oi_off);
+#else
+                    const uint16_t *src_i = B->oidx + jk->oi_off;
+#endif
+                    uint16_t *dst_i = i_dst + i_cur;
+                    uint32_t ni = jk->oi_ni;
+                    if (v_cur == 0u) {
+                        memcpy(dst_i, src_i, ni * 2u);
+                    } else {
+                        uint16_t vb = (uint16_t)v_cur;
+                        uint32_t j = 0;
+#ifdef __ARM_NEON
+                        uint16x8_t vbase = vdupq_n_u16(vb);
+                        for (; j + 8u <= ni; j += 8u)
+                            vst1q_u16(dst_i + j, vaddq_u16(vld1q_u16(src_i + j), vbase));
+#endif
+                        for (; j < ni; j++) dst_i[j] = (uint16_t)(src_i[j] + vb);
+                    }
+                    v_cur += jk->o_nv;
+                    i_cur += ni;
+                }
+                static const float k_id12[12] = { 1,0,0, 0,1,0, 0,0,1, 0,0,0 };
+                Gxv3dLights L;
+                memset(&L, 0, sizeof(L));
+                if (jb->has_nrm) {
+                    L.amb[0] = 0.62f; L.amb[1] = 0.60f; L.amb[2] = 0.67f;
+                    L.n = 1;
+                    L.dir[0][0] = jb->lx; L.dir[0][1] = jb->ly; L.dir[0][2] = jb->lz;
+                    L.col[0][0] = 0.95f;  L.col[0][1] = 0.95f;  L.col[0][2] = 0.82f;
+                } else {
+                    L.amb[0] = 1.0f; L.amb[1] = 1.0f; L.amb[2] = 1.0f;
+                    L.n = 0;
+                }
+                Gxv3dDraw dd;
+                memset(&dd, 0, sizeof(dd));
+                memcpy(dd.world, k_id12, sizeof(k_id12));
+                dd.uscale = 1.0f;
+                dd.light = 2;
+                dd.lamb = jb->skin_lamb;
+                dd.lemis = 0x0000FFFFu;
+                dd.lemit = 0u;
+                dd.lights = &L;
+                dd.st = jb->st;
+                dd.variant = GXV3D_SKIN4;
+                dd.layout = s_v3d_skin4_layout;
+                dd.bone_set = last_bs_h;
+                Gxv3dItem it;
+                it.mesh = rm; it.byte_off = voff; it.first_vertex = 0;
+                it.idx_mesh = im; it.idx_byte_off = ioff;
+                it.count = i_cur; it.prim = GXV3D_TRIS; it.d = &dd;
+                gxv3d_draw_list(&it, 1u);
+            }
+            i = end - 1u;
+            continue;
+        }
+#endif
         if (!jb->o_nv || !jb->oi_ni) {
             s_3d_empty++;
             continue;
@@ -4292,7 +5600,7 @@ static void j3d_emit_buf(J3dBuf *B) {
             uint32_t span_nv = jb->o_nv;
             while (end < B->nj) {
                 const Exec3dJob *jn = &B->jobs[end];
-                if (jn->gpu_static || !jn->o_nv || !jn->oi_ni) break;
+                if (jn->gpu_static || jn->gpu_skin || !jn->o_nv || !jn->oi_ni) break;
                 if (jn->prim_type == 1u || jn->prim_type == 2u) break;
                 if (memcmp(&jn->st, &jb->st, sizeof(GxvState)) != 0) break;
                 if (jn->o_off < jb->o_off) break;
@@ -4374,7 +5682,7 @@ static void j3d_submit_async(void) {
     if (s_c2_thr >= 0) {
         /* Drain any batches Core 2 has already finished before deciding whether to steal */
         while (s_j_emit < s_c2_cons) {
-            sceKernelWaitSema(s_c2_done, 1, NULL);
+            P1_T0(_p1cs); sceKernelWaitSema(s_c2_done, 1, NULL); P1_ADD(s_p1_c2s, _p1cs);
             __sync_synchronize();
             j3d_emit_buf(&s_jbuf[s_j_emit & (J3D_NBUF - 1u)]);
             s_j_emit++;
@@ -4402,14 +5710,14 @@ static void j3d_submit_async(void) {
         sceKernelSignalSema(s_c2_go, 1);
         /* Drain any batches Core 2 finished while we worked */
         while (s_j_emit < s_c2_cons) {
-            sceKernelWaitSema(s_c2_done, 1, NULL);
+            P1_T0(_p1cs); sceKernelWaitSema(s_c2_done, 1, NULL); P1_ADD(s_p1_c2s, _p1cs);
             __sync_synchronize();
             j3d_emit_buf(&s_jbuf[s_j_emit & (J3D_NBUF - 1u)]);
             s_j_emit++;
         }
         /* Only wait if ring is completely full */
         if (s_j_prod - s_j_emit >= J3D_NBUF) {
-            sceKernelWaitSema(s_c2_done, 1, NULL);
+            P1_T0(_p1cs); sceKernelWaitSema(s_c2_done, 1, NULL); P1_ADD(s_p1_c2s, _p1cs);
             __sync_synchronize();
             j3d_emit_buf(&s_jbuf[s_j_emit & (J3D_NBUF - 1u)]);
             s_j_emit++;
@@ -4485,6 +5793,15 @@ static void exec_3d(void) {
             }
             s_skip_offtex++; return;
         }
+#if TOA_WAVE20_ZERO_ALPHA_CULL
+        if (blend && ((g_alpha1 >> 4) & 3u) == 0u &&
+            (IS_SKIN_MPG(g_mpg_end) || g_mpg_end == 0x557u || g_mpg_end == 0x56cu)) {
+            const float *_fb0 = (const float *)g_vu_mem[0x3fb];
+            if (_fb0[3] <= 0.001f && (_fb0[0] + _fb0[1] + _fb0[2]) > 0.01f) {
+                s_3d_culled++; return;
+            }
+        }
+#endif
         if (g_has_skin && !IS_SKIN_MPG(g_mpg_end)) {
             static int s_sk_other_log = 0;
             if (s_sk_other_log < 10) {
@@ -4528,6 +5845,13 @@ static void exec_3d(void) {
             float w_near = (vp[2] > 65535.0f) ? (vp[2] * (1.0f / 65535.0f)) : 1.0f;
             const float cull_xpad = 24.0f;
             const float cull_xmax = 536.0f;
+#if TOA_WAVE21_CULL_YPAD
+            const float cull_ypad = 24.0f;
+            const float cull_ymax = 472.0f;
+#else
+            const float cull_ypad = 0.0f;
+            const float cull_ymax = 448.0f;
+#endif
             const float (*fpos)[3] = g_pos_ptr;
             uint8_t all_out = 0x1Fu;
             if (n <= 5u) {
@@ -4539,7 +5863,7 @@ static void exec_3d(void) {
                     uint8_t co;
                     if (cw <= w_near) co = 0x01u;
                     else co = (uint8_t)(((cx * vp0 < -cull_xpad * cw) << 1) | ((cx * vp0 > cull_xmax * cw) << 2) |
-                                        ((cy < 0.0f) << 3) | ((cy * vp1 > 448.0f * cw) << 4));
+                                        ((cy * vp1 < -cull_ypad * cw) << 3) | ((cy * vp1 > cull_ymax * cw) << 4));
                     all_out &= co;
                     if (!all_out) goto aabb_visible;
                 }
@@ -4556,7 +5880,7 @@ static void exec_3d(void) {
                         float cw = px*m[0][3] + py*m[1][3] + pz*m[2][3] + m[3][3];
                         uint8_t co = (cw <= w_near) ? 0x01u
                             : (uint8_t)(((cx * vp0 < -cull_xpad * cw) << 1) | ((cx * vp0 > cull_xmax * cw) << 2) |
-                                        ((cy < 0.0f) << 3) | ((cy * vp1 > 448.0f * cw) << 4));
+                                        ((cy * vp1 < -cull_ypad * cw) << 3) | ((cy * vp1 > cull_ymax * cw) << 4));
                         co_acc &= co;
                         if (!co_acc) goto aabb_visible;
                     }
@@ -4620,10 +5944,11 @@ static void exec_3d(void) {
                             if (min_r > 0.0f) { all_out = 0x04u; }
                             else {
                                 float m01 = m[0][1], m11 = m[1][1], m21 = m[2][1], m31 = m[3][1];
-                                float max_y = (m01 > 0.0f ? maxx : minx) * m01 + (m11 > 0.0f ? maxy : miny) * m11 + (m21 > 0.0f ? maxz : minz) * m21 + m31;
+                                float ty0 = m01 * vp1 + cull_ypad * m03, ty1 = m11 * vp1 + cull_ypad * m13, ty2 = m21 * vp1 + cull_ypad * m23, ty3 = m31 * vp1 + cull_ypad * m33;
+                                float max_y = (ty0 > 0.0f ? maxx : minx) * ty0 + (ty1 > 0.0f ? maxy : miny) * ty1 + (ty2 > 0.0f ? maxz : minz) * ty2 + ty3;
                                 if (max_y < 0.0f) { all_out = 0x08u; }
                                 else {
-                                    float by0 = m01 * vp1 - 448.0f * m03, by1 = m11 * vp1 - 448.0f * m13, by2 = m21 * vp1 - 448.0f * m23, by3 = m31 * vp1 - 448.0f * m33;
+                                    float by0 = m01 * vp1 - cull_ymax * m03, by1 = m11 * vp1 - cull_ymax * m13, by2 = m21 * vp1 - cull_ymax * m23, by3 = m31 * vp1 - cull_ymax * m33;
                                     float min_b = (by0 < 0.0f ? maxx : minx) * by0 + (by1 < 0.0f ? maxy : miny) * by1 + (by2 < 0.0f ? maxz : minz) * by2 + by3;
                                     if (min_b > 0.0f) all_out = 0x10u;
                                 }
@@ -4849,14 +6174,32 @@ static void exec_3d(void) {
         st_pre.linear = 1;
         st_pre.addr_u = use_voronoi_3d ? GXV_ADDR_CLAMP : (((g_clamp1 & 3u) == 0u || (g_clamp1 & 3u) == 3u) ? GXV_ADDR_WRAP : GXV_ADDR_CLAMP);
         st_pre.addr_v = use_voronoi_3d ? GXV_ADDR_CLAMP : ((((g_clamp1 >> 2) & 3u) == 0u || ((g_clamp1 >> 2) & 3u) == 3u) ? GXV_ADDR_WRAP : GXV_ADDR_CLAMP);
+#ifndef TOA_3D_ALPHA1_FIX
+#define TOA_3D_ALPHA1_FIX 1
+#endif
         st_pre.blend = blend ? 1 : 0;
         st_pre.src = GXV_BLEND_SRCALPHA;
         st_pre.dst = (((g_alpha1 >> 2) & 3u) == 2u && ((g_alpha1 >> 6) & 3u) == 1u) ? GXV_BLEND_ONE : GXV_BLEND_INVSRCALPHA;
+#if TOA_3D_ALPHA1_FIX
+        uint32_t _a1_fix = 0xFFFFFFFFu;
+        if (blend && ((g_alpha1 >> 4) & 3u) == 2u) {
+            uint32_t _fa = (uint32_t)((g_alpha1 >> 32) & 0xFFu);
+            _a1_fix = (_fa >= 0x80u) ? 255u : (_fa << 1);
+            if (_a1_fix == 255u) st_pre.src = GXV_BLEND_ONE;
+        }
+#endif
         apply_ps2_atest(&st_pre, use_tex, blend, s_last_tex_trans);
         st_pre.zfunc = GXV_Z_GEQUAL;
         st_pre.zwrite = g_zmsk ? 0 : 1;
         if (textured && st_pre.atest != GXV_AT_ALWAYS && st_pre.zwrite && (g_alpha1 & 0xFFu) == 0x44u &&
-            !is_skin && !IS_SKIN_MPG(g_mpg_end)) {
+            !is_skin && !IS_SKIN_MPG(g_mpg_end)
+#if TOA_WAVE20_SKY_BLEND
+            && g_mpg_end != 0x744u && g_mpg_end != 0x56cu
+#endif
+#if TOA_WAVE18_CUTOUT_TRANS_ONLY
+            && s_last_tex_trans
+#endif
+           ) {
             st_pre.blend = 0;
             st_pre.aref = 96;
             st_pre.linear = 0;
@@ -4865,7 +6208,14 @@ static void exec_3d(void) {
         /* VU1 mpg=0x72f is the single-sided backface-culled static environment microprogram (front = CCW on Y-down screen). */
         st_pre.cull = (g_mpg_end == 0x72fu) ? GXV_CULL_CW : GXV_CULL_NONE;
         st_pre.color_write = 1;
-        int has_outline = (is_skin && has_nrm && !s_last_tex_trans);
+        int gpu_skin = 0;
+#if TOA_GPU_SKIN4
+        if (s_v3d_skin4_ready && is_skin && !s_shot_wire_pend &&
+            (ptype3 == 3u || ptype3 == 4u) && bcnt >= 4u && bcnt <= (GXV3D_MAX_PALETTE * 4u)) {
+            gpu_skin = 1;
+        }
+#endif
+        int has_outline = (is_skin && !gpu_skin && has_nrm && !s_last_tex_trans);
         int gpu_static = (s_v3d_ready && !is_skin && !has_outline &&
                           (!has_nrm || !IS_SKIN_MPG(g_mpg_end)) &&
                           (ptype3 == 3u || ptype3 == 4u));
@@ -4904,6 +6254,8 @@ static void exec_3d(void) {
         jb->has_outline = (uint8_t)has_outline;
         jb->prim_type = (uint8_t)(prim & 7u);
         jb->gpu_static = (uint8_t)gpu_static;
+        jb->gpu_skin = (uint8_t)gpu_skin;
+        jb->skin_lamb = 0xFFFFFFFFu;
         jb->use_strip_lut = 0;
         memcpy(jb->m, g_vu_mem[0x3f0], 64);
         float vp[4]; memcpy(vp, g_vu_mem[0x3f7], 16);
@@ -4913,6 +6265,28 @@ static void exec_3d(void) {
         jb->lx = 0.70f; jb->ly = 0.65f; jb->lz = -0.30f;
         jb->uv_su = textured ? s_last_uv_su : 1.0f;
         jb->uv_sv = textured ? s_last_uv_sv : 1.0f;
+        jb->has_uv_mat = 0;
+#if TOA_WAVE21_VU1_UV_MAT
+        if (textured && g_mpg_uv_base != 0u) {
+            const float *uax = (const float *)g_vu_mem[g_mpg_uv_base];
+            const float *vax = (const float *)g_vu_mem[g_mpg_uv_base + 1u];
+            const float *uof = (const float *)g_vu_mem[g_mpg_uv_base + 2u];
+            float a0 = uax[0], a1 = uax[1], b0 = vax[0], b1 = vax[1], t0 = uof[0], t1 = uof[1];
+            if (a0 > -1024.0f && a0 < 1024.0f && a1 > -1024.0f && a1 < 1024.0f &&
+                b0 > -1024.0f && b0 < 1024.0f && b1 > -1024.0f && b1 < 1024.0f &&
+                t0 > -1024.0f && t0 < 1024.0f && t1 > -1024.0f && t1 < 1024.0f) {
+                float mag = fabsf(a0) + fabsf(a1) + fabsf(b0) + fabsf(b1);
+                int is_id = (fabsf(a0 - 1.0f) < 1e-5f && fabsf(a1) < 1e-5f &&
+                             fabsf(b0) < 1e-5f && fabsf(b1 - 1.0f) < 1e-5f &&
+                             fabsf(t0) < 1e-5f && fabsf(t1) < 1e-5f);
+                if (mag > 1e-4f && !is_id) {
+                    jb->has_uv_mat = 1;
+                    jb->uv_m00 = a0 * jb->uv_su; jb->uv_m01 = b0 * jb->uv_su; jb->uv_tx = t0 * jb->uv_su;
+                    jb->uv_m10 = a1 * jb->uv_sv; jb->uv_m11 = b1 * jb->uv_sv; jb->uv_ty = t1 * jb->uv_sv;
+                }
+            }
+        }
+#endif
         if (has_nrm) {
             memcpy(jb->nm, g_vu_mem[0x3d0], 48);
             float lvec[4]; memcpy(lvec, g_vu_mem[0x3f6], 16);
@@ -4930,10 +6304,14 @@ static void exec_3d(void) {
         jb->use_tint = 0;
         if (!is_skin && !IS_SKIN_MPG(g_mpg_end)) {
             const float *fb = (const float *)g_vu_mem[0x3fb];
+#ifndef TOA_MODULATE_2X_ALL_FX
+#define TOA_MODULATE_2X_ALL_FX 1
+#endif
             if (!st_pre.zwrite && st_pre.blend) {
                 if ((fb[0] + fb[1] + fb[2]) > 0.01f && fb[3] > 0.01f) {
 #if TOA_PS2_MODULATE_2X
-                    float rgb_mul = (textured && g_tfx == 0u && use_col && g_mpg_end == 0x557u) ? 1024.0f : 512.0f;
+                    int _fx2x = (g_mpg_end == 0x557u || (TOA_MODULATE_2X_ALL_FX && (g_mpg_end == 0x56cu || g_mpg_end == 0x744u)));
+                    float rgb_mul = (textured && g_tfx == 0u && use_col && _fx2x) ? 1024.0f : 512.0f;
 #else
                     float rgb_mul = 512.0f;
 #endif
@@ -4969,6 +6347,20 @@ static void exec_3d(void) {
             }
 #endif
         }
+#if TOA_3D_ALPHA1_FIX
+        if (_a1_fix != 0xFFFFFFFFu && !is_skin) {
+            jb->am = 0xFF000000u;
+            if (_a1_fix < 255u) {
+                if (jb->use_tint) {
+                    jb->tint_a = (uint16_t)((jb->tint_a * _a1_fix + 127u) / 255u);
+                } else {
+                    jb->use_tint = 1;
+                    jb->tint_r = 256u; jb->tint_g = 256u; jb->tint_b = 256u;
+                    jb->tint_a = (uint16_t)_a1_fix;
+                }
+            }
+        }
+#endif
         if (__builtin_expect(s_shot_wire_pend, 0) && s_shot_dbg_cnt < 64) {
             static uint64_t s_shot_sigs[64];
             static int s_shot_sig_n = 0, s_shot_sig_f = -1;
@@ -4987,6 +6379,21 @@ static void exec_3d(void) {
                     _3fd[0], _3fd[1], _3fd[2], _3fd[3],
                     _3fe[0], _3fe[1], _3fe[2], _3fe[3]);
             }
+            static int s_shot_sky_n = 0, s_shot_sky_f = -1;
+            if (s_shot_sky_f != g_frame_no) { s_shot_sky_f = g_frame_no; s_shot_sky_n = 0; }
+            float _bx0 = 1e9f, _by0 = 1e9f, _bx1 = -1e9f, _by1 = -1e9f;
+            for (uint32_t _k = 0; _k < n; _k++) {
+                float _x = g_pos_ptr[_k][0], _y = g_pos_ptr[_k][1], _z = g_pos_ptr[_k][2];
+                float _cw = _x*jb->m[0][3] + _y*jb->m[1][3] + _z*jb->m[2][3] + jb->m[3][3];
+                if (_cw > 1e-3f) {
+                    float _iw = 1.0f / _cw;
+                    float _sx = (_x*jb->m[0][0] + _y*jb->m[1][0] + _z*jb->m[2][0] + jb->m[3][0]) * _iw * jb->vp0;
+                    float _sy = (_x*jb->m[0][1] + _y*jb->m[1][1] + _z*jb->m[2][1] + jb->m[3][1]) * _iw * jb->vp1;
+                    if (_sx < _bx0) _bx0 = _sx; if (_sx > _bx1) _bx1 = _sx;
+                    if (_sy < _by0) _by0 = _sy; if (_sy > _by1) _by1 = _sy;
+                }
+            }
+            int _in_sky = (_by0 < 180.0f && _by1 > 0.0f && _bx1 > 0.0f && _bx0 < 512.0f);
             uint64_t _sig = ((uint64_t)(g_mpg_end & 0xFFFu) << 48) | ((uint64_t)(prim & 7u) << 45) |
                             ((uint64_t)textured << 44) | ((uint64_t)blend << 43) | ((uint64_t)st_pre.zwrite << 42) |
                             ((uint64_t)is_skin << 41) | ((uint64_t)jb->use_tint << 40) |
@@ -4994,6 +6401,12 @@ static void exec_3d(void) {
                             ((uint64_t)(g_alpha1 & 0xFFu) << 23) | (uint64_t)(g_tbp0 & 0xFFFFu);
             int _dup = 0;
             for (int _si = 0; _si < s_shot_sig_n; _si++) { if (s_shot_sigs[_si] == _sig) { _dup = 1; break; } }
+            if (_dup && _in_sky && s_shot_sky_n < 32) {
+                s_shot_sky_n++;
+                LOG("SHOT_SKY f=%d mpg=0x%x tbp=0x%x n=%u a1=0x%llx zw=%d c0=0x%08x bb=(%.0f,%.0f)-(%.0f,%.0f)\n",
+                    g_frame_no, g_mpg_end, g_tbp0, n, (unsigned long long)g_alpha1, st_pre.zwrite,
+                    use_col ? g_col_ptr[0] : 0xFFFFFFFFu, _bx0, _by0, _bx1, _by1);
+            }
             if (!_dup) {
                 if (s_shot_sig_n < 64) s_shot_sigs[s_shot_sig_n++] = _sig;
                 uint32_t uv_or = 0; uint32_t c0 = use_col ? g_col_ptr[0] : 0xFFFFFFFFu;
@@ -5014,11 +6427,18 @@ static void exec_3d(void) {
                 }
                 const float *_fb = (const float *)g_vu_mem[0x3fb];
                 s_shot_dbg_cnt++;
-                LOG("SHOT_3D f=%d mpg=0x%x pt=%u tex=%d bl=%d zw=%d tbp=0x%x tpsm=0x%x tfx=%u tcc=%u a1=0x%llx n=%u uvf=%u uvor=0x%x col=%d sk=%d tint=%d c0=0x%08x fb=(%.2f,%.2f,%.2f,%.2f) cbp=0x%x cpsm=0x%x csa=%u tw=%u th=%u p0=0x%08x p1=0x%08x\n",
+                LOG("SHOT_3D f=%d mpg=0x%x pt=%u tex=%d bl=%d zw=%d tbp=0x%x tbw=%u tpsm=0x%x tfx=%u tcc=%u a1=0x%llx t1=0x%llx cl=0x%llx st=(%d,%d,%u,%u) bb=(%.0f,%.0f)-(%.0f,%.0f) n=%u uvf=%u uvor=0x%x col=%d sk=%d tint=%d c0=0x%08x fb=(%.2f,%.2f,%.2f,%.2f) cbp=0x%x cpsm=0x%x csa=%u tw=%u th=%u p0=0x%08x p1=0x%08x uvm=%d(%.2f,%.2f,%.2f,%.2f,%.2f,%.2f)\n",
                     g_frame_no, g_mpg_end, (unsigned)(prim & 7u), textured, blend, st_pre.zwrite,
-                    g_tbp0, g_tpsm, g_tfx, g_tcc, (unsigned long long)g_alpha1, n, (unsigned)g_uv_fmt, uv_or,
+                    g_tbp0, g_tbw, g_tpsm, g_tfx, g_tcc, (unsigned long long)g_alpha1,
+                    (unsigned long long)g_test1, (unsigned long long)g_clamp1,
+                    (int)st_pre.blend, (int)st_pre.linear, (unsigned)st_pre.atest, (unsigned)st_pre.aref,
+                    _bx0, _by0, _bx1, _by1,
+                    n, (unsigned)g_uv_fmt, uv_or,
                     use_col, is_skin, jb->use_tint, c0, _fb[0], _fb[1], _fb[2], _fb[3],
-                    g_cbp, g_cpsm, g_csa, g_tw, g_th, _p0, _p1);
+                    g_cbp, g_cpsm, g_csa, g_tw, g_th, _p0, _p1,
+                    (int)jb->has_uv_mat,
+                    jb->has_uv_mat ? jb->uv_m00 : 0.0f, jb->has_uv_mat ? jb->uv_m01 : 0.0f, jb->has_uv_mat ? jb->uv_tx : 0.0f,
+                    jb->has_uv_mat ? jb->uv_m10 : 0.0f, jb->has_uv_mat ? jb->uv_m11 : 0.0f, jb->has_uv_mat ? jb->uv_ty : 0.0f);
             }
         }
         uint32_t vo = jb->v_off;
@@ -5328,7 +6748,7 @@ static void parse_vif1(const uint32_t *w, uint32_t nw) {
     if (s_vif_direct_rem > 0u) {
         uint32_t q = nw >> 2;
         if (q > s_vif_direct_rem) q = s_vif_direct_rem;
-        if (q > 0u) parse_gif((const uint8_t *)w, q);
+        if (q > 0u) { P1_T0(_p1gc); parse_gif((const uint8_t *)w, q); P1_ADD(s_p1_gif, _p1gc); }
         s_vif_direct_rem -= q;
         i += q * 4u;
     }
@@ -5341,7 +6761,7 @@ static void parse_vif1(const uint32_t *w, uint32_t nw) {
             uint32_t _m = (imm >> 15) & 1u;
 #ifndef HLE_HOST
             s_p3_masked = (int)_m;
-            if (_m == 0u && s_p3_active) p3_step_packet();
+            if (_m == 0u && s_p3_active) { P1_T0(_p1p3); p3_step_packet(); P1_ADD(s_p1_p3, _p1p3); }
 #endif
         } else if (cmd == 0x01) { cl = imm & 0xFFu; wl = (imm >> 8) & 0xFFu; if (!wl) wl = 1;
         } else if (cmd == 0x50 || cmd == 0x51) {
@@ -5362,10 +6782,13 @@ static void parse_vif1(const uint32_t *w, uint32_t nw) {
                 break;
             }
 #endif
+#if TOA_WAVE21_VU1_UV_MAT
+            mpg_scan_uv_base(imm, w + i, q);
+#endif
             if (q < 256) { g_mpg_end = imm + q; }
             i += q * 2u;
         } else if (cmd == 0x14 || cmd == 0x15 || cmd == 0x17) {
-            if (g_mpg_end == 0x2f && imm == 0) exec_mpg47();
+            if (g_mpg_end == 0x2f && imm == 0) { P1_T0(_p1m47); exec_mpg47(); P1_ADD(s_p1_mpg47, _p1m47); }
             else if (g_mpg_end != 0x2f && g_last_n >= 3) {
 #ifndef HLE_HOST
                 PROF_T0(_t3); exec_3d(); PROF_ADD(s_us_3d, _t3);
@@ -5624,6 +7047,9 @@ static int parse_vif1_tail_zc(const uint32_t *w, uint32_t nw) {
         uint32_t words = q * 2u;
         if (words > nw) return 0;
         s_vif_tail_n = 0;
+#if TOA_WAVE21_VU1_UV_MAT
+        mpg_scan_uv_base(imm, w, q);
+#endif
         if (q < 256u) g_mpg_end = imm + q;
         if (words < nw) parse_vif1(w + words, nw - words);
         return 1;
@@ -5656,9 +7082,13 @@ void toa_gfx_dma(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t ta
         if (s_ring_buf) {
             if (ch == 1 || ch == 2) {
                 uint32_t nb = qwc * 16u;
+#if !TOA_WAVE9_DMA_FAST
                 uint64_t _tc0 = sceKernelGetProcessTimeWide();
+#endif
                 gfx_ring_push((uint32_t)ch, p, nb);
+#if !TOA_WAVE9_DMA_FAST
                 s_dma_us_copy += sceKernelGetProcessTimeWide() - _tc0;
+#endif
                 s_dma_calls++; s_dma_bytes += nb; s_dma_m0_bytes += nb;
             }
             s_us_dma += sceKernelGetProcessTimeWide() - _tdma0;
@@ -5672,11 +7102,118 @@ void toa_gfx_dma(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t ta
     if (mode != 1) return;
 #ifndef HLE_HOST
     if (s_ring_buf && (ch == 1 || ch == 2)) {
+        uint32_t _wk_dma = hle_where; hle_where = 0xF0000020u;
         static struct { const uint8_t *p; uint32_t nb; uint32_t off; } s_dseg[32768];
         uint32_t seg_n = 0, tot_b = 0, inl_b = 0, zc_b = 0, tcur = tadr;
         uint32_t retstk[2]; int asp = 0, end = 0, guard = 0, overflow = 0;
         const int tte = ((chcr & 0x40u) && ch == 1);
         const int tie = (chcr & 0x80u) != 0u;
+#if TOA_WAVE14_DMA_FAST
+        const uint8_t * const ram = hle_ram;
+        const uint8_t * const spr = hle_spr;
+        const uint32_t t_off_base = tadr & 0x01FFFFFFu;
+        const uint8_t *cur_p = NULL;
+        uint32_t cur_nb = 0u, cur_off = 0xFFFFFFFFu;
+        int has_cur = 0;
+        while (!end && guard++ < 100000) {
+            const uint8_t *tp;
+            if (tcur & 0x80000000u) tp = spr + (tcur & 0x3FF0u);
+            else { uint32_t p = tcur & 0x1FFFFFF0u; if (p >= 0x02000000u) break; tp = ram + p; }
+            uint64_t tag; memcpy(&tag, tp, 8);
+            uint32_t n = (uint32_t)(tag & 0xFFFFu), id = (uint32_t)((tag >> 28) & 7u);
+            uint32_t addr = (uint32_t)(tag >> 32), data;
+            int was_in_call = (asp > 0);
+            switch (id) {
+            case 0: data = addr; end = 1; break;
+            case 1: data = tcur + 16u; tcur = data + (n << 4); break;
+            case 2: data = tcur + 16u; tcur = addr; break;
+            case 3: case 4: data = addr; tcur += 16u; break;
+            case 5: data = tcur + 16u; if (asp < 2) retstk[asp++] = data + (n << 4); tcur = addr; break;
+            case 6: data = tcur + 16u; if (asp) tcur = retstk[--asp]; else end = 1; break;
+            default: data = tcur + 16u; end = 1; break;
+            }
+            if (tte) {
+                const uint8_t *sp = tp + 8;
+                if (has_cur && cur_off == 0xFFFFFFFFu && cur_p + cur_nb == sp) {
+                    cur_nb += 8u;
+                } else {
+                    if (has_cur) {
+                        if (seg_n >= 32768u) { overflow = 1; break; }
+                        s_dseg[seg_n].p = cur_p; s_dseg[seg_n].nb = cur_nb; s_dseg[seg_n].off = cur_off; seg_n++;
+                    }
+                    cur_p = sp; cur_nb = 8u; cur_off = 0xFFFFFFFFu; has_cur = 1;
+                }
+                tot_b += 8u; inl_b += 8u;
+            }
+            if (n) {
+                uint32_t nb = n << 4;
+                const uint8_t *dp;
+                uint32_t zoff = 0xFFFFFFFFu;
+                if (data & 0x80000000u) {
+                    dp = spr + (data & 0x3FF0u);
+                } else {
+                    uint32_t d_off = data & 0x1FFFFFF0u;
+                    if (d_off >= 0x02000000u) { if (tie && ((tag >> 31) & 1u)) end = 1; continue; }
+                    dp = ram + d_off;
+#if !TOA_WAVE22_NO_ZC_RACE
+#if TOA_WAVE22_AUTO_VOL_ZC
+                    if (nb >= 512u && d_off + nb <= 0x02000000u) {
+                        if (id == 0u || id == 3u || id == 4u || (id == 6u && was_in_call)) {
+                            uint32_t dist = (d_off > t_off_base) ? (d_off - t_off_base) : (t_off_base - d_off);
+                            if (dist >= 0x00080000u && zc_pages_clean(d_off, nb)) zoff = d_off;
+                        }
+                    }
+#else
+                    if (nb >= 48u && d_off + nb <= 0x02000000u) {
+#if TOA_WAVE21_SAFE_REF_ZC
+                        if (id == 0u || id == 3u || id == 4u || (id == 6u && was_in_call)) {
+                            uint32_t dist = (d_off > t_off_base) ? (d_off - t_off_base) : (t_off_base - d_off);
+                            if (dist >= 0x00080000u) zoff = d_off;
+                        }
+#else
+                        if (id == 0u || id == 3u || id == 4u) {
+                            zoff = d_off;
+                        } else if (id == 6u && was_in_call) {
+                            uint32_t dist = (d_off > t_off_base) ? (d_off - t_off_base) : (t_off_base - d_off);
+                            if (dist >= 0x00080000u) zoff = d_off;
+                        }
+#endif
+                    }
+#endif
+#endif
+                }
+                if (zoff != 0xFFFFFFFFu) {
+                    if (has_cur && cur_off != 0xFFFFFFFFu && cur_off + cur_nb == zoff) {
+                        cur_nb += nb;
+                    } else {
+                        if (has_cur) {
+                            if (seg_n >= 32768u) { overflow = 1; break; }
+                            s_dseg[seg_n].p = cur_p; s_dseg[seg_n].nb = cur_nb; s_dseg[seg_n].off = cur_off; seg_n++;
+                        }
+                        cur_p = dp; cur_nb = nb; cur_off = zoff; has_cur = 1;
+                    }
+                    zc_b += nb;
+                } else {
+                    if (has_cur && cur_off == 0xFFFFFFFFu && cur_p + cur_nb == dp) {
+                        cur_nb += nb;
+                    } else {
+                        if (has_cur) {
+                            if (seg_n >= 32768u) { overflow = 1; break; }
+                            s_dseg[seg_n].p = cur_p; s_dseg[seg_n].nb = cur_nb; s_dseg[seg_n].off = cur_off; seg_n++;
+                        }
+                        cur_p = dp; cur_nb = nb; cur_off = 0xFFFFFFFFu; has_cur = 1;
+                    }
+                    inl_b += nb;
+                }
+                tot_b += nb;
+            }
+            if (tie && ((tag >> 31) & 1u)) end = 1;
+        }
+        if (!overflow && has_cur) {
+            if (seg_n >= 32768u) overflow = 1;
+            else { s_dseg[seg_n].p = cur_p; s_dseg[seg_n].nb = cur_nb; s_dseg[seg_n].off = cur_off; seg_n++; }
+        }
+#else
         while (!end && guard++ < 100000) {
             const uint8_t *tp = gfx_ptr(tcur);
             if (!tp) break;
@@ -5709,7 +7246,6 @@ void toa_gfx_dma(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t ta
                 if (dp) {
                     uint32_t nb = n * 16u;
                     uint32_t zoff = 0xFFFFFFFFu;
-                    /* Pass 39: zero-copy static REF/REFE/REFS, and CALL'd RET only if >=1MB away from dynamic tadr buffer */
                     if (nb >= 48u && dp >= hle_ram && dp + nb <= hle_ram + 0x02000000u) {
                         uint32_t d_off = (uint32_t)(dp - hle_ram);
                         if (id == 0u || id == 3u || id == 4u) {
@@ -5752,20 +7288,27 @@ void toa_gfx_dma(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t ta
             }
             if (tie && ((tag >> 31) & 1u)) end = 1;
         }
+#endif
         if (!overflow) {
+            hle_where = 0xF0000021u;
+#if TOA_WAVE14_C0_PROF || !TOA_WAVE9_DMA_FAST
             uint64_t _tc0 = sceKernelGetProcessTimeWide();
             s_dma_us_walk += _tc0 - _tdma0;
+#endif
             if (tot_b > 0u) {
                 uint32_t next_wr;
                 if (zc_b >= 256u) { /* True zero-copy: Core 1 parses hle_ram + off in-place */
-                    uint32_t pkt_b = 8u + seg_n * 8u + inl_b;
+                    uint32_t pkt_b = 8u + seg_n * (uint32_t)sizeof(GfxSegDesc) + inl_b;
                     uint8_t *pkt = gfx_ring_reserve((uint32_t)(ch + 2), pkt_b, &next_wr);
                     memcpy(pkt, &seg_n, 4); memcpy(pkt + 4, &tot_b, 4);
                     GfxSegDesc *descs = (GfxSegDesc *)(pkt + 8u);
-                    uint8_t *dst = pkt + 8u + seg_n * 8u;
+                    uint8_t *dst = pkt + 8u + seg_n * (uint32_t)sizeof(GfxSegDesc);
                     for (uint32_t si = 0; si < seg_n; si++) {
                         uint32_t nb = s_dseg[si].nb, off = s_dseg[si].off;
                         descs[si].nb = nb; descs[si].off = off;
+#if TOA_WAVE22_AUTO_VOL_ZC
+                        descs[si].sig = (off != 0xFFFFFFFFu) ? zc_sig3(s_dseg[si].p, nb) : 0u;
+#endif
                         if (off == 0xFFFFFFFFu) {
                             dma_memcpy_fast(dst, s_dseg[si].p, nb);
                             dst += nb;
@@ -5784,11 +7327,17 @@ void toa_gfx_dma(int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t ta
                     s_dma_calls++; s_dma_bytes += tot_b;
                 }
             }
+#if TOA_WAVE14_C0_PROF || !TOA_WAVE9_DMA_FAST
             uint64_t _tc1 = sceKernelGetProcessTimeWide();
             s_dma_us_copy += _tc1 - _tc0;
             s_us_dma += _tc1 - _tdma0;
+#else
+            s_us_dma += sceKernelGetProcessTimeWide() - _tdma0;
+#endif
+            hle_where = _wk_dma;
             return;
         }
+        hle_where = _wk_dma;
         s_dma_ovf++;
     }
 #endif
