@@ -68,26 +68,23 @@ static uint32_t s_sysc_prev[256];
 
 void hle_sysc_top3_str(char *buf, size_t sz, uint32_t frames)
 {
-    uint32_t top_d[3] = {0, 0, 0};
-    int top_i[3] = {-1, -1, -1};
+    uint32_t top_d[5] = {0, 0, 0, 0, 0};
+    int top_i[5] = {-1, -1, -1, -1, -1};
     for (int i = 0; i < 256; i++) {
         uint32_t c = s_sysc_hist[i];
         uint32_t d = c - s_sysc_prev[i];
         s_sysc_prev[i] = c;
-        if (d > top_d[0]) {
-            top_d[2] = top_d[1]; top_i[2] = top_i[1];
-            top_d[1] = top_d[0]; top_i[1] = top_i[0];
-            top_d[0] = d; top_i[0] = i;
-        } else if (d > top_d[1]) {
-            top_d[2] = top_d[1]; top_i[2] = top_i[1];
-            top_d[1] = d; top_i[1] = i;
-        } else if (d > top_d[2]) {
-            top_d[2] = d; top_i[2] = i;
+        for (int k = 0; k < 5; k++) {
+            if (d > top_d[k]) {
+                for (int j = 4; j > k; j--) { top_d[j] = top_d[j - 1]; top_i[j] = top_i[j - 1]; }
+                top_d[k] = d; top_i[k] = i;
+                break;
+            }
         }
     }
     size_t o = 0;
     if (sz) buf[0] = '\0';
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 5; k++) {
         if (top_i[k] < 0 || !top_d[k]) break;
         const char *nm = hle_syscall_name(top_i[k]);
         uint32_t pf = frames ? (top_d[k] / frames) : top_d[k];
@@ -109,26 +106,53 @@ static void sys_entry_impl(R5900Ctx *c)
         RET(hle_cur ? hle_cur->id : 1);
         return;
     }
+#ifndef TOA_WAVE35_SYSC_FAST
+#define TOA_WAVE35_SYSC_FAST 1 /* Wave 35: Direct-RAM ReferThreadStatus + self-thread fast-path */
+#endif
     if (n == 48 || n == -49) {
         if (!hle_in_intr) hle_vtime += 64;
         uint32_t a0 = ARG(0), a1 = ARG(1);
+#if TOA_WAVE35_SYSC_FAST
+        HleThread *t = (a0 == 0 || (hle_cur && (int)a0 == hle_cur->id)) ? hle_cur : hle_thread((int)a0);
+#else
         HleThread *t = a0 == 0 ? hle_cur : hle_thread((int)a0);
+#endif
         if (!t) { RET(-1); return; }
         int32_t r = thread_status_bits(t);
         if (a1) {
-            uint32_t p = a1;
-            sw_(p + 0, (uint32_t)r);
-            sw_(p + 4, t->entry);
-            sw_(p + 8, t->stack);
-            sw_(p + 12, t->stack_size);
-            sw_(p + 16, t->gp);
-            sw_(p + 20, (uint32_t)t->init_prio);
-            sw_(p + 24, (uint32_t)t->prio);
-            sw_(p + 28, t->attr);
-            sw_(p + 32, t->option);
-            sw_(p + 36, t->status == TS_WAIT ? (t->wait_kind == WK_SEMA ? 2 : 1) : 0);
-            sw_(p + 40, t->status == TS_WAIT ? (uint32_t)t->wait_id : 0);
-            sw_(p + 44, (uint32_t)t->wakeup_count);
+#if TOA_WAVE35_SYSC_FAST
+            uint32_t pa = a1 & 0x1FFFFFFFu;
+            if ((pa & 3u) == 0u && pa <= hle_ram_end - 48u) {
+                uint32_t *out = (uint32_t *)(hle_ram + pa);
+                out[0]  = (uint32_t)r;
+                out[1]  = t->entry;
+                out[2]  = t->stack;
+                out[3]  = t->stack_size;
+                out[4]  = t->gp;
+                out[5]  = (uint32_t)t->init_prio;
+                out[6]  = (uint32_t)t->prio;
+                out[7]  = t->attr;
+                out[8]  = t->option;
+                out[9]  = t->status == TS_WAIT ? (t->wait_kind == WK_SEMA ? 2u : 1u) : 0u;
+                out[10] = t->status == TS_WAIT ? (uint32_t)t->wait_id : 0u;
+                out[11] = (uint32_t)t->wakeup_count;
+            } else
+#endif
+            {
+                uint32_t p = a1;
+                sw_(p + 0, (uint32_t)r);
+                sw_(p + 4, t->entry);
+                sw_(p + 8, t->stack);
+                sw_(p + 12, t->stack_size);
+                sw_(p + 16, t->gp);
+                sw_(p + 20, (uint32_t)t->init_prio);
+                sw_(p + 24, (uint32_t)t->prio);
+                sw_(p + 28, t->attr);
+                sw_(p + 32, t->option);
+                sw_(p + 36, t->status == TS_WAIT ? (t->wait_kind == WK_SEMA ? 2 : 1) : 0);
+                sw_(p + 40, t->status == TS_WAIT ? (uint32_t)t->wait_id : 0);
+                sw_(p + 44, (uint32_t)t->wakeup_count);
+            }
         }
         RET(r);
         return;
@@ -153,6 +177,60 @@ static void sys_entry_impl(R5900Ctx *c)
         RET(r);
         if (n > 0) hle_reschedule();
         return;
+    }
+#endif
+#ifndef TOA_WAVE24_SYSC_FAST
+#define TOA_WAVE24_SYSC_FAST 1 /* Wave 24: Fast-path trivial zero-side-effect syscalls before PZ_SCOPE + hle_safe_point */
+#endif
+#if TOA_WAVE24_SYSC_FAST
+    if (n == 100 || n == -104) { /* FlushCache */ if (!hle_in_intr) hle_vtime += 32; RET(0); return; }
+    if (n == 118 || n == -118) { /* sceSifDmaStat */ if (!hle_in_intr) hle_vtime += 32; RET(-1); return; }
+    if (n == 112 || n == -112) { /* GsGetIMR */ if (!hle_in_intr) hle_vtime += 32; RET((int32_t)gs_imr); return; }
+    if (n == 113 || n == -113) { /* GsPutIMR */ if (!hle_in_intr) hle_vtime += 32; int32_t old = (int32_t)gs_imr; gs_imr = ARG(0); RET(old); return; }
+    if (n == 21 || n == -27) { /* _DisableIntc */ if (!hle_in_intr) hle_vtime += 32; uint32_t b = 1u << (ARG(0) & 31); int32_t r = !!(hle_intc_mask & b); hle_intc_mask &= ~b; RET(r); return; }
+    if (n == 23 || n == -29) { /* _DisableDmac */ if (!hle_in_intr) hle_vtime += 32; uint32_t b = 1u << (16 + (ARG(0) & 15)); int32_t r = !!(hle_dmac_stat & b); hle_dmac_stat &= ~b; RET(r); return; }
+    if (n == 69 || n == -70) { /* PollSema */ if (!hle_in_intr) hle_vtime += 48; RET(hle_sema_poll((int)ARG(0))); return; }
+#endif
+#ifndef TOA_WAVE25_SYSC_SUSP_SEMA
+#define TOA_WAVE25_SYSC_SUSP_SEMA 1 /* Wave 25: Fast-path SuspendThread, ResumeThread, uncontended SignalSema/WaitSema (~190 calls/f) */
+#endif
+#if TOA_WAVE25_SYSC_SUSP_SEMA
+    if (n == 55 || n == -56) { /* SuspendThread / iSuspendThread */
+        if (!hle_in_intr) hle_vtime += 48;
+        uint32_t a0 = ARG(0);
+        HleThread *t = hle_thread((int)a0);
+        if (!t || t == hle_cur) { RET(-1); return; }
+        t->suspended++;
+        RET((int32_t)a0);
+        return;
+    }
+    if (n == 57 || n == -58) { /* ResumeThread / iResumeThread */
+        if (!hle_in_intr) hle_vtime += 48;
+        uint32_t a0 = ARG(0);
+        HleThread *t = hle_thread((int)a0);
+        if (!t || !t->suspended) { RET(-1); return; }
+        t->suspended--;
+        RET((int32_t)a0);
+        if (n > 0 && t->suspended == 0 && t->status == TS_READY && (!hle_cur || t->prio < hle_cur->prio)) hle_reschedule();
+        return;
+    }
+    if (n == 66 || n == -67) { /* Uncontended SignalSema / iSignalSema */
+        uint32_t sid = ARG(0);
+        if (sid > 0 && sid < HLE_MAX_SEMAS && hle_semas[sid].used && !hle_semas[sid].waiters && hle_semas[sid].count < hle_semas[sid].max_count) {
+            if (!hle_in_intr) hle_vtime += 48;
+            hle_semas[sid].count++;
+            RET((int32_t)sid);
+            return;
+        }
+    }
+    if (n == 68) { /* Uncontended WaitSema */
+        uint32_t sid = ARG(0);
+        if (sid > 0 && sid < HLE_MAX_SEMAS && hle_semas[sid].used && hle_semas[sid].count > 0) {
+            if (!hle_in_intr) hle_vtime += 48;
+            hle_semas[sid].count--;
+            RET((int32_t)sid);
+            return;
+        }
     }
 #endif
     PZ_SCOPE(syscall);
@@ -519,3 +597,84 @@ void hle_syscalls_install(void)
 {
     for (int i = 0; i < RT_NSYSCALLS; i++) rt_syscall_table[i] = sys_entry;
 }
+
+/* Wave 36: Native CRI critical-section / thread helpers (called from toa_stubs.c wraps) */
+int32_t hle_w36_resume_if_suspended(uint32_t tid)
+{
+    if (tid == 0u) return 0;
+    if (!hle_in_intr) hle_vtime += 64; /* ReferThreadStatus */
+    HleThread *t = hle_thread((int)tid);
+    if (!t) return 0;
+    int st = thread_status_bits(t);
+    if (st != 8 && st != 12) return 0;
+    if (!hle_in_intr) hle_vtime += 48; /* ResumeThread */
+    if (!t->suspended) return -1;
+    t->suspended--;
+    if (t->suspended == 0 && t->status == TS_READY && (!hle_cur || t->prio < hle_cur->prio))
+        hle_reschedule();
+    return (int32_t)tid;
+}
+
+int32_t hle_w36_suspend_if_not_suspended(uint32_t tid)
+{
+    if (tid == 0u) return 0;
+    if (!hle_in_intr) hle_vtime += 64; /* ReferThreadStatus */
+    HleThread *t = hle_thread((int)tid);
+    if (!t) return -1;
+    int st = thread_status_bits(t);
+    if (st == 8 || st == 12) return 0;
+    if (!hle_in_intr) hle_vtime += 48; /* SuspendThread */
+    if (t == hle_cur) return -1;
+    t->suspended++;
+    return (int32_t)tid;
+}
+
+void hle_w36_cri_enter(void)
+{
+    uint32_t cnt = gw(0x0050d7c0u);
+    if (cnt == 0u) {
+        int tid = hle_cur ? hle_cur->id : 1;
+        if (!hle_in_intr) hle_vtime += 80; /* GetThreadId (32) + ChangeThreadPriority (48) */
+        uint32_t new_prio = gw(0x0050d790u);
+        int old_prio;
+        if (hle_cur) {
+            old_prio = hle_cur->prio;
+            int np = (int)new_prio & 127;
+            hle_cur->prio = np;
+            if (np > old_prio) hle_reschedule();
+        } else {
+            old_prio = hle_change_priority(tid, (int)new_prio);
+            hle_reschedule();
+        }
+        sw_(0x005150b0u, (uint32_t)old_prio);
+        sw_(0x005150b4u, (uint32_t)tid);
+        (void)hle_w36_resume_if_suspended(gw(0x0050d818u));
+        cnt = gw(0x0050d7c0u);
+    }
+    sw_(0x0050d7c0u, cnt + 1u);
+}
+
+void hle_w36_cri_leave(void)
+{
+    int32_t cnt = (int32_t)gw(0x0050d7c0u) - 1;
+    sw_(0x0050d7c0u, (uint32_t)cnt);
+    if (cnt == 0) {
+        (void)hle_w36_suspend_if_not_suspended(gw(0x0050d818u));
+        int tid = hle_cur ? hle_cur->id : 1;
+        if (!hle_in_intr) hle_vtime += 80; /* GetThreadId (32) + ChangeThreadPriority (48) */
+        uint32_t saved_prio = gw(0x005150b0u);
+        if (hle_cur) {
+            int cur_p = hle_cur->prio;
+            int np = (int)saved_prio & 127;
+            hle_cur->prio = np;
+            if (np > cur_p) hle_reschedule();
+        } else {
+            (void)hle_change_priority(tid, (int)saved_prio);
+            hle_reschedule();
+        }
+    }
+    if ((int32_t)gw(0x0050d7c0u) < 0) {
+        sw_(0x0050d7c0u, 0u);
+    }
+}
+

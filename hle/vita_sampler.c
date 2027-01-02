@@ -127,6 +127,7 @@ static void sm_name(uint32_t id, char *b, size_t n)
     else if (id == 0xF0000023u) snprintf(b, n, "hle.frame_fence");
     else if (id == 0xF0000024u) snprintf(b, n, "hle.vblank_pace");
     else if (id == 0xF0000025u) snprintf(b, n, "hle.syscall");
+    else if (id == 0xF0000026u) snprintf(b, n, "hle.idle");
     else if (id >= 0xF0100000u) snprintf(b, n, "hook_%07x", id & 0x0FFFFFFFu);   /* bind.py --fidst: an HLE hook */
     else if (id >> 28) snprintf(b, n, "ov%u_fn_%08x", id >> 28, id & 0x0FFFFFFFu);
     else snprintf(b, n, "fn_%08x", id);

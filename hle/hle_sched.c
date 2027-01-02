@@ -40,7 +40,21 @@ volatile uint64_t g_c0_us_intr = 0;
 static int in_idle;
 
 /* ------------------------------------------------------------------ ready queues */
+#ifndef TOA_WAVE24_RQ_BITMASK
+#define TOA_WAVE24_RQ_BITMASK 1 /* Wave 24: O(1) 128-bit priority bitmask for rq_best() instead of 128-slot linear scan */
+#endif
 static HleThread *rq_head[128], *rq_tail[128];
+#if TOA_WAVE24_RQ_BITMASK
+static uint64_t rq_mask_lo, rq_mask_hi;
+static inline void rq_bit_set(int p) {
+    if (p < 64) rq_mask_lo |= (1ull << p);
+    else rq_mask_hi |= (1ull << (p - 64));
+}
+static inline void rq_bit_clear(int p) {
+    if (p < 64) rq_mask_lo &= ~(1ull << p);
+    else rq_mask_hi &= ~(1ull << (p - 64));
+}
+#endif
 
 static void rq_remove(HleThread *t)
 {
@@ -51,6 +65,9 @@ static void rq_remove(HleThread *t)
     *pp = t->next;
     if (rq_tail[p] == t) rq_tail[p] = prev;
     t->next = NULL;
+#if TOA_WAVE24_RQ_BITMASK
+    if (!rq_head[p]) rq_bit_clear(p);
+#endif
 }
 static void rq_push_tail(HleThread *t)
 {
@@ -58,6 +75,9 @@ static void rq_push_tail(HleThread *t)
     t->next = NULL;
     if (rq_tail[p]) rq_tail[p]->next = t; else rq_head[p] = t;
     rq_tail[p] = t;
+#if TOA_WAVE24_RQ_BITMASK
+    rq_bit_set(p);
+#endif
 }
 static void rq_push_head(HleThread *t)
 {
@@ -65,13 +85,34 @@ static void rq_push_head(HleThread *t)
     t->next = rq_head[p];
     rq_head[p] = t;
     if (!rq_tail[p]) rq_tail[p] = t;
+#if TOA_WAVE24_RQ_BITMASK
+    rq_bit_set(p);
+#endif
 }
 static HleThread *rq_best(void)
 {
+#if TOA_WAVE24_RQ_BITMASK
+    uint64_t m = rq_mask_lo;
+    while (m) {
+        int p = __builtin_ctzll(m);
+        for (HleThread *t = rq_head[p]; t; t = t->next)
+            if (!t->suspended) return t;
+        m &= m - 1ull;
+    }
+    m = rq_mask_hi;
+    while (m) {
+        int p = 64 + __builtin_ctzll(m);
+        for (HleThread *t = rq_head[p]; t; t = t->next)
+            if (!t->suspended) return t;
+        m &= m - 1ull;
+    }
+    return NULL;
+#else
     for (int p = 0; p < 128; p++)
         for (HleThread *t = rq_head[p]; t; t = t->next)
             if (!t->suspended) return t;
     return NULL;
+#endif
 }
 
 HleThread *hle_thread(int id)
@@ -667,8 +708,15 @@ void hle_backedge_slow(R5900Ctx *c)
     hle_stat_backedges += done;
     if (!c || hle_in_intr) { hle_time_charge(8ull * done); return; }
     hle_safe_point(c, 8ull * done);
+#ifndef TOA_WAVE25_WAIT_FAST
+#define TOA_WAVE25_WAIT_FAST 1 /* Wave 25: Skip on 1st slow-path hit in verified pure wait loops (saves 50% of fn_001a4508 / fn_0032bce8 spin) */
+#endif
     uint32_t w = hle_where;
+#if TOA_WAVE25_WAIT_FAST
+    int skip = hle_opt_idle_skip && is_wait_loop(w);
+#else
     int skip = hle_opt_idle_skip && w == last_slow_where && is_wait_loop(w);
+#endif
     last_slow_where = w;
     if (!skip) return;
     uint64_t t = next_event_time();
@@ -693,11 +741,14 @@ void hle_safe_point(R5900Ctx *c, uint64_t cost)
 
 void hle_idle_advance(void)
 {
+    uint32_t _wk_idle = hle_where;
+    hle_where = 0xF0000026u;
     uint64_t t = next_event_time();
     if (t > hle_vtime) {
         { PZ_SCOPE(pace); hle_bootpace_pace(t); if (hle_pack_pace) hle_pack_pace(t); hle_plat_pace(t); }   /* PSP: real time catches up with the next event */
         hle_vtime = t;
     }
+    hle_where = _wk_idle;
     idle_jumps++;
     due_events();
     hle_check_limits();

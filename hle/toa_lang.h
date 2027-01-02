@@ -23,5 +23,11 @@ int         toa_lang_cycle(int dir);
 const char *toa_lang_code(void);        /* "en", "es", "fr", "de", "it", "pt" */
 const char *toa_lang_tag(void);         /* "EN", "ES", "FR", "DE", "IT", "PT" */
 const char *toa_lang_name(int lang);    /* "English", "Español", ... */
+int         toa_lang_es_elf_loaded(void);
+void        toa_lang_set_es_elf_loaded(int v);
+int         toa_lang_is_es_font(void);
+int         toa_lang_it_elf_loaded(void);
+void        toa_lang_set_it_elf_loaded(int v);
+int         toa_lang_is_it_font(void);
 
 #endif /* TOA_LANG_H */

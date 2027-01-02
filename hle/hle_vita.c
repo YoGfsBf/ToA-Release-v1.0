@@ -31,6 +31,7 @@ static int vita_clock = 1;                   /* --clock 0|1: set the user-mode m
 #include <psp2/display.h>
 #include <psp2/ctrl.h>
 #include "hle.h"
+#include "toa_lang.h"
 
 /* Issue #1 (zero-config startup): disable T6 asm+sceIo selftest by default,
  * use playable built-in args when args.txt is absent, allow loading SLUS_213.86
@@ -609,10 +610,12 @@ static int load_elf(const char *path, uint32_t *entry)
         fseek(f, phoff + i * phentsize, SEEK_SET);
         if (fread(ph, 4, 8, f) != 8) { fclose(f); return 0; }
         if (ph[0] != 1 || ph[4] == 0) continue;
-        if (ph[2] + ph[5] > hle_ram_end) { fclose(f); return 0; }
+        uint32_t dst_va = ph[2];
+        if (dst_va == 0x006D0580u && ph[4] <= 0x10000u) dst_va = 0x000B0000u; /* Italian PHDR[5] safe low-RAM reloc */
+        if (dst_va + ph[5] > hle_ram_end) { fclose(f); return 0; }
         fseek(f, ph[1], SEEK_SET);
-        if (fread(hle_ram + ph[2], 1, ph[4], f) != ph[4]) { fclose(f); return 0; }
-        LOG("loaded segment %08x filesz %x memsz %x\n", ph[2], ph[4], ph[5]);
+        if (fread(hle_ram + dst_va, 1, ph[4], f) != ph[4]) { fclose(f); return 0; }
+        LOG("loaded segment %08x (dst %08x) filesz %x memsz %x\n", ph[2], dst_va, ph[4], ph[5]);
     }
     fclose(f);
     *entry = e;
@@ -677,9 +680,11 @@ static int load_elf_from_iso(const char *iso_path, const char *target_name, uint
         uint32_t ph[8];
         if (sceIoPread(fd, ph, 32, base + (SceOff)(phoff + i * phentsize)) != 32) { sceIoClose(fd); return 0; }
         if (ph[0] != 1 || ph[4] == 0) continue;
-        if (ph[2] + ph[5] > hle_ram_end) { sceIoClose(fd); return 0; }
-        if (sceIoPread(fd, hle_ram + ph[2], ph[4], base + (SceOff)ph[1]) != (int)ph[4]) { sceIoClose(fd); return 0; }
-        LOG("loaded segment %08x filesz %x memsz %x (from ISO)\n", ph[2], ph[4], ph[5]);
+        uint32_t dst_va = ph[2];
+        if (dst_va == 0x006D0580u && ph[4] <= 0x10000u) dst_va = 0x000B0000u; /* Italian PHDR[5] safe low-RAM reloc */
+        if (dst_va + ph[5] > hle_ram_end) { sceIoClose(fd); return 0; }
+        if (sceIoPread(fd, hle_ram + dst_va, ph[4], base + (SceOff)ph[1]) != (int)ph[4]) { sceIoClose(fd); return 0; }
+        LOG("loaded segment %08x (dst %08x) filesz %x memsz %x (from ISO)\n", ph[2], dst_va, ph[4], ph[5]);
     }
     sceIoClose(fd);
     *entry = e;
@@ -1051,7 +1056,15 @@ int main(void)
     hle_ram = ram;
     memset(hle_ram, 0, HLE_RAM_SIZE);
     uint32_t entry = 0;
-    int elf_ok = load_elf(hle_elf_path, &entry);
+    int elf_ok = 0;
+    if (toa_lang_get() == TOA_LANG_ES) {
+        elf_ok = load_elf(VITA_ROOT "lang/es/" HLE_PACK_BOOT_ELF, &entry);
+        if (elf_ok) LOG("LANG: loaded Spanish ELF %slang/es/%s\n", VITA_ROOT, HLE_PACK_BOOT_ELF);
+    } else if (toa_lang_get() == TOA_LANG_IT) {
+        elf_ok = load_elf(VITA_ROOT "lang/it/" HLE_PACK_BOOT_ELF, &entry);
+        if (elf_ok) LOG("LANG: loaded Italian ELF %slang/it/%s\n", VITA_ROOT, HLE_PACK_BOOT_ELF);
+    }
+    if (!elf_ok) elf_ok = load_elf(hle_elf_path, &entry);
 #if TOA_RELEASE_DEFAULTS
     if (!elf_ok) elf_ok = load_elf(VITA_ROOT "disc/" HLE_PACK_BOOT_ELF, &entry);
     if (!elf_ok) {
@@ -1069,6 +1082,26 @@ int main(void)
 #else
     if (!elf_ok) { LOG("cannot load ELF %s\n", hle_elf_path); hle_plat_exit(4); }
 #endif
+    /* Auto-detect Spanish / Italian patched SLUS_213.86 in guest RAM */
+    uint32_t sig_380fa0 = *(const uint32_t *)((const uint8_t *)hle_ram + 0x00380FA0u);
+    if (sig_380fa0 == 0x3C01005Bu) {
+        toa_lang_set_es_elf_loaded(1);
+        LOG("LANG: detected Spanish patched SLUS_213.86 in RAM (full ES font + ELF remap active)\n");
+    } else if (sig_380fa0 == 0x0804BD54u) {
+        toa_lang_set_it_elf_loaded(1);
+        /* Relocate .rodata/.data 32-bit pointers targeting PHDR[5] (0x006D0580..0x006D4200 -> 0x000B0000+) */
+        int reloc_cnt = 0;
+        uint32_t *dw = (uint32_t *)((uint8_t *)hle_ram + 0x0052E000u);
+        uint32_t *dw_end = (uint32_t *)((uint8_t *)hle_ram + 0x005D7800u);
+        for (; dw < dw_end; dw++) {
+            uint32_t v = *dw;
+            if (v >= 0x006D0580u && v < 0x006D4200u) {
+                *dw = 0x000B0000u + (v - 0x006D0580u);
+                reloc_cnt++;
+            }
+        }
+        LOG("LANG: detected Italian patched SLUS_213.86 in RAM (full IT font + ELF remap, relocated %d PHDR5 ptrs)\n", reloc_cnt);
+    }
     LOG("PS2RC Vita: ELF %s entry %08x, disc %s, guest RAM end %08x, RAM %p (host %.1f s)\n", hle_elf_path,
         entry, disc, hle_ram_end, ram, hle_host_seconds());
     char mpath[512];

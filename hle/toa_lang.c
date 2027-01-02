@@ -27,6 +27,8 @@ static const char *s_lang_names[TOA_LANG_COUNT] = {
 
 static int s_lang = TOA_LANG_EN;
 static int s_lang_inited = 0;
+static int s_es_elf_loaded = 0;
+static int s_it_elf_loaded = 0;
 
 static int parse_lang_code(const char *buf)
 {
@@ -134,4 +136,34 @@ const char *toa_lang_name(int lang)
 {
     if (lang < 0 || lang >= TOA_LANG_COUNT) lang = TOA_LANG_EN;
     return s_lang_names[lang];
+}
+
+int toa_lang_es_elf_loaded(void)
+{
+    return s_es_elf_loaded;
+}
+
+void toa_lang_set_es_elf_loaded(int v)
+{
+    s_es_elf_loaded = v ? 1 : 0;
+}
+
+int toa_lang_is_es_font(void)
+{
+    return (toa_lang_get() == TOA_LANG_ES) || s_es_elf_loaded;
+}
+
+int toa_lang_it_elf_loaded(void)
+{
+    return s_it_elf_loaded;
+}
+
+void toa_lang_set_it_elf_loaded(int v)
+{
+    s_it_elf_loaded = v ? 1 : 0;
+}
+
+int toa_lang_is_it_font(void)
+{
+    return (toa_lang_get() == TOA_LANG_IT) || s_it_elf_loaded;
 }

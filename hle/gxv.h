@@ -117,6 +117,7 @@ int gxv_tex_create(unsigned w, unsigned h);    /* returns handle > 0 */
 enum { GXV_TEX_RGBA8 = 0, GXV_TEX_P8 = 1, GXV_TEX_P4 = 2 };
 int gxv_tex_create_fmt(unsigned w, unsigned h, int fmt);   /* v1.9; gxv_tex_create(w, h) = GXV_TEX_RGBA8 */
 int gxv_tex_palette(int tex, const uint32_t *rgba8, unsigned n);   /* v1.9: n = 256 (P8) or 16 (P4); fewer -> rest black */
+void gxv_tex_debug_hash(int tex, uint32_t *pix_h, uint32_t *pal_h);
 /* v1.10 render-to-texture (PS2 radiosity / shadow rasters / mirrors / env maps):
  *  gxv_rt_create: an RGBA8 texture that can also be rendered into (handle usable as GxvState.tex; gxv_tex_update refuses it;
  *    free with gxv_tex_destroy). flags GXV_RT_DEPTH = own depth buffer (cleared to cfg.clear_depth at every rt_begin).
@@ -143,6 +144,7 @@ void gxv_set_view(int x, int y, int w, int h);
  * is copied. Then e.g. draw rt full-screen with blend ONE/ONE for radiosity. */
 int gxv_grab(int rt);
 int gxv_tex_update(int tex, const void *rgba8, unsigned pitch_bytes);
+int gxv_tex_copy_pixels(int dst_tex, int src_tex);
 void gxv_tex_destroy(int tex);
 int gxv_readback(void *dst_960x544_rgba8);     /* copy of the last presented frame (tests) */
 int gxv_capture_fb(int tex);                   /* snapshot last presented 960x544 frame into 512x512 RGBA8 texture (rows 0..447) */

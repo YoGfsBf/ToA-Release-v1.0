@@ -21,7 +21,14 @@
 #define H 544
 #define STRIDE 960
 #define NBUF 3   /* v1.3: triple buffering (GXV_DBG_DOUBLE_BUFFER -> 2) */
+#ifndef GXV_WAVE23_MAXTEX
+#define GXV_WAVE23_MAXTEX 1 /* 8192 GXV handles so 8-way s_vtex (4096) + 8-way s_dsrc_tex (2048) + deferred + RTs never exhaust handles */
+#endif
+#if GXV_WAVE23_MAXTEX
+#define MAXTEX 8192
+#else
 #define MAXTEX 4096
+#endif
 #define MAXFP 128
 #ifndef GXV_WAVE11_TEX_FAST
 #define GXV_WAVE11_TEX_FAST 1
@@ -808,6 +815,29 @@ int gxv_tex_update(int h, const void *rgba8, unsigned pitch)
 	return 0;
 }
 
+int gxv_tex_copy_pixels(int dst_h, int src_h)
+{
+	if (dst_h <= 0 || dst_h >= MAXTEX || src_h <= 0 || src_h >= MAXTEX) return -1;
+	Tex *d = &G.tex[dst_h];
+	Tex *s = &G.tex[src_h];
+	if (!d->live || !s->live || d->rt || d->alias || s->rt || s->alias) return -1;
+	if (d->w != s->w || d->h != s->h || d->fmt != s->fmt || d->stride != s->stride) return -1;
+	if (!d->mem.base || !s->mem.base) return -1;
+	SceUInt64 t0 = now_us();
+	if (d->last_frame != ~0u && d->last_frame >= completed()) {
+		TexMem nb;
+		if (tm_alloc(d->stride * d->h, &nb) < 0) return -2;
+		defer_block(&d->mem);
+		d->mem = nb;
+		if (sceGxmTextureInitLinear(&d->t, d->mem.base, tex_gxm_fmt(d->fmt), d->w, d->h, 0) < 0) return -3;
+		if (d->fmt != GXV_TEX_RGBA8 && sceGxmTextureSetPalette(&d->t, d->pal.base) < 0) return -3;
+		d->last_frame = ~0u;
+	}
+	memcpy(d->mem.base, s->mem.base, d->stride * d->h);
+	G.st.us_tex += (unsigned)(now_us() - t0);
+	return 0;
+}
+
 int gxv_tex_palette(int h, const uint32_t *rgba8, unsigned n)
 {
 	if (h <= 0 || h >= MAXTEX || !G.tex[h].live || !rgba8 || G.tex[h].fmt == GXV_TEX_RGBA8) return -1;
@@ -827,6 +857,32 @@ int gxv_tex_palette(int h, const uint32_t *rgba8, unsigned n)
 	int r = sceGxmTextureSetPalette(&t->t, t->pal.base);
 	G.st.us_tex += (unsigned)(now_us() - t0);
 	return r < 0 ? -3 : 0;
+}
+
+void gxv_tex_debug_hash(int h, uint32_t *pix_h, uint32_t *pal_h)
+{
+	uint32_t px = 0u, pl = 0u;
+	if (h > 0 && h < MAXTEX && G.tex[h].live) {
+		Tex *t = &G.tex[h];
+		if (t->mem.base) {
+			unsigned rb = tex_row_bytes(t->fmt, t->w);
+			uint32_t acc = 2166136261u;
+			for (unsigned y = 0; y < t->h; y++) {
+				const uint8_t *row = (const uint8_t *)t->mem.base + y * t->stride;
+				for (unsigned x = 0; x < rb; x++) { acc ^= row[x]; acc *= 16777619u; }
+			}
+			px = acc;
+		}
+		if (t->fmt != GXV_TEX_RGBA8 && t->pal.base) {
+			unsigned nb = pal_entries(t->fmt) * 4u;
+			const uint8_t *p = (const uint8_t *)t->pal.base;
+			uint32_t acc = 2166136261u;
+			for (unsigned i = 0; i < nb; i++) { acc ^= p[i]; acc *= 16777619u; }
+			pl = acc;
+		}
+	}
+	if (pix_h) *pix_h = px;
+	if (pal_h) *pal_h = pl;
 }
 
 

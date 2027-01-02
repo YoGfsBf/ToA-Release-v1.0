@@ -209,8 +209,10 @@ static const uint8_t s_font5x7[95][7] = {
 #define CHEAT_DROP_STEAL  (1u << 10) /* 100% enemy item drop & steal success rate */
 #define CHEAT_SOLO_MODE   (1u << 11) /* Solo battle mode (Slot 1 only; restores party after) */
 #define CHEAT_1HP_ENEMY   (1u << 12) /* 1-Hit KO: locks all living battle enemies to 1 HP */
-#define CHEAT_SMART_ITEMS (1u << 13) /* AI executes requested battle items immediately (no 3s delay/cooldown) */
-#define CHEAT_MULTI_TUTTI (1u << 14) /* Allows any number of party members to equip Tutti in C.Core menu */
+#define CHEAT_SMART_ITEMS       (1u << 13) /* AI executes requested battle items immediately (no 3s delay/cooldown) */
+#define CHEAT_MULTI_TUTTI       (1u << 14) /* Allows any number of party members to equip Tutti in C.Core menu */
+#define CHEAT_1HP_PARTY         (1u << 15) /* Party 1 HP Challenge: drops living party to 1 HP; restores on OFF */
+#define CHEAT_EXPANDED_AI_ITEMS (1u << 16) /* AI uses Life/Panacea/Stone Bottles, Lemon/Pine/Miracle Gels, Specific/Treat */
 
 typedef struct {
     uint32_t magic;
@@ -233,6 +235,11 @@ typedef struct {
 } CombatSave;
 
 static CheatSave  s_cheats = { CHEAT_MAGIC, 0u, 0, 0 };
+static int        s_hair_orig_saved = 0;
+static uint8_t    s_hair_orig_val   = 0x80u;
+static int        s_party_1hp_saved = 0;
+static uint32_t   s_party_1hp_backup[NUM_CHARS];
+static uint32_t   s_party_1hp_backup2[NUM_CHARS];
 static CombatSave s_combat = { COMBAT_MAGIC, 0u, 0u, 0u, 0u, {{0}} };
 static int        s_set_b_active = 0;
 static uint16_t   s_set_a_backup[NUM_CHARS][4];
@@ -279,6 +286,8 @@ enum {
     ACT_HAIR,
     ACT_HEAL,
     ACT_ADD_EXP,
+    ACT_RESET_LV1_KEEP,
+    ACT_RESET_LV1_FULL,
     ACT_ADD_GALD,
     ACT_REFILL_TOOLS,
     ACT_REFILL_FOOD,
@@ -298,6 +307,12 @@ enum {
 #ifndef TOA_SHOW_60FPS_FIELD_TOGGLE
 #define TOA_SHOW_60FPS_FIELD_TOGGLE 0
 #endif
+#ifndef TOA_LEVEL1_RESET_CHEATS
+#define TOA_LEVEL1_RESET_CHEATS 1
+#endif
+#ifndef TOA_EXPANDED_AI_ITEMS_HOOK
+#define TOA_EXPANDED_AI_ITEMS_HOOK 1
+#endif
 
 static const CheatItem s_cheat_items[] = {
     {"Language / Idioma / Langue",    "Switches overlay & lang/<code>/ patch language (auto-saved)", 0, ACT_LANGUAGE},
@@ -308,7 +323,11 @@ static const CheatItem s_cheat_items[] = {
     {"Save Card Bank (400 Slots)",    "Cycles 8 virtual memory cards (50 slots each; B1=default)", 0, ACT_SAVE_BANK},
     {"100% Drop & Steal Rate",        "Guarantees enemy item drops & 100% steal success",         CHEAT_DROP_STEAL, 0},
     {"1-Hit KO (Enemies 1 HP)",       "Drops all living enemies in battle to 1 HP (toggle live)",  CHEAT_1HP_ENEMY,  0},
+    {"Party 1 HP (Restores on OFF)",  "Drops living party members to 1 HP; restores HP when OFF",  CHEAT_1HP_PARTY,  0},
     {"Smart AI Items (No Delay)",     "Skips AI item request countdown & battle item cooldown",    CHEAT_SMART_ITEMS, 0},
+#if TOA_EXPANDED_AI_ITEMS_HOOK
+    {"Expanded AI Items (Life/Gels)", "AI uses Life/Panacea/Stone Bottles, Lemon/Pine/Miracle Gels", CHEAT_EXPANDED_AI_ITEMS, 0},
+#endif
     {"Everyone Can Equip Tutti",      "Lets multiple party members equip Tutti in C.Core menu",    CHEAT_MULTI_TUTTI, 0},
     {"Solo Battle Mode (Leader Only)","Fight battles solo as Slot 1; full party restores after",  CHEAT_SOLO_MODE,  0},
     {"Party Swap: Slot 1 (Leader)",   "Cycles any character (incl. Asch) into Battle Slot 1",     0, ACT_PARTY_0},
@@ -326,6 +345,10 @@ static const CheatItem s_cheat_items[] = {
     {"Luke Hair Style",               "Cycles Normal / Long Hair / Short Hair live",              0, ACT_HAIR},
     {"Full Party Heal (HP + TP)",     "One-shot: restores all 7 characters to full HP/TP",        0, ACT_HEAL},
     {"+10,000 EXP (All Party)",       "One-shot: adds 10,000 EXP to all 7 characters",            0, ACT_ADD_EXP},
+#if TOA_LEVEL1_RESET_CHEATS
+    {"Reset Party to Lv.1 (Keep Stats)","One-shot: Lv.1 & 0 EXP for all 7; keeps stats for Tutti", 0, ACT_RESET_LV1_KEEP},
+    {"Reset Party to Lv.1 (Base Stats)","One-shot: true Lv.1 reset (EXP, base stats & C.Core bonus)",0, ACT_RESET_LV1_FULL},
+#endif
     {"+100,000 Gald",                 "One-shot: adds 100,000 Gald",                              0, ACT_ADD_GALD},
     {"Refill Gels & Tools (x15)",     "One-shot: sets all Gels, Bottles & Herbs to 15",           0, ACT_REFILL_TOOLS},
     {"Refill Food Ingredients (x15)", "One-shot: sets all cooking ingredients to 15",             0, ACT_REFILL_FOOD},
@@ -724,8 +747,18 @@ static void run_cheat_action(int act)
         s_cheats.hair_mode = (s_cheats.hair_mode + 1) % 3;
         save_cheats();
         if (game_ram_ready()) {
-            if (s_cheats.hair_mode == 1) sb_(ADDR_LUKE_HAIR, 0x80u);
-            else if (s_cheats.hair_mode == 2) sb_(ADDR_LUKE_HAIR, 0xA0u);
+            if (s_cheats.hair_mode == 0) {
+                if (s_hair_orig_saved) {
+                    sb_(ADDR_LUKE_HAIR, s_hair_orig_val);
+                    s_hair_orig_saved = 0;
+                }
+            } else {
+                if (!s_hair_orig_saved) {
+                    s_hair_orig_val = gb(ADDR_LUKE_HAIR);
+                    s_hair_orig_saved = 1;
+                }
+                sb_(ADDR_LUKE_HAIR, s_cheats.hair_mode == 1 ? 0x80u : 0xA0u);
+            }
         }
         set_toast(s_cheats.hair_mode == 0 ? "Luke Hair: Normal" :
                   s_cheats.hair_mode == 1 ? "Luke Hair: Long Hair" : "Luke Hair: Short Hair");
@@ -756,6 +789,62 @@ static void run_cheat_action(int act)
         }
         set_toast("+10,000 EXP added (win 1 battle to level)!");
         break;
+#if TOA_LEVEL1_RESET_CHEATS
+    case ACT_RESET_LV1_KEEP:
+        for (int i = 0; i < NUM_CHARS; i++) {
+            uint32_t cobj = (ADDR_CHAR_BASE - 0x10u) + (uint32_t)i * CHAR_STRIDE;
+            sb_(cobj + 0x10u, 1u);   /* Level = 1 (fn_0028b120) */
+            sw_(cobj + 0x18u, 0u);   /* EXP = 0 */
+            sh_(cobj + 0x320u, 0u);  /* level-up sub-accumulator */
+        }
+        set_toast("All 7 reset to Lv.1 / 0 EXP (stats kept)!");
+        break;
+    case ACT_RESET_LV1_FULL: {
+        /* Authentic Lv.1 base stats from _GRUP_.DAT (HP, TP, P.ATK*10, P.DEF*10, F.ATK*10, F.DEF*10, AGL*10) */
+        static const uint32_t s_lv1_base[NUM_CHARS][7] = {
+            {210u, 30u, 440u, 400u, 100u, 500u, 400u}, /* Luke */
+            {190u, 50u, 340u, 500u, 200u, 600u, 450u}, /* Tear */
+            {250u, 60u, 280u, 600u, 250u, 700u, 450u}, /* Jade */
+            {210u, 40u, 300u, 650u, 200u, 500u, 300u}, /* Anise */
+            {200u, 30u, 340u, 500u, 150u, 700u, 550u}, /* Guy */
+            {195u, 25u, 400u, 500u, 150u, 600u, 500u}, /* Natalia */
+            {210u, 20u, 440u, 400u, 100u, 500u, 400u}, /* Asch */
+        };
+        if (s_cheats.flags & CHEAT_GOD_STATS) {
+            s_cheats.flags &= ~CHEAT_GOD_STATS;
+            save_cheats();
+        }
+        s_party_1hp_saved = 0;
+        for (int i = 0; i < NUM_CHARS; i++) {
+            uint32_t cobj = (ADDR_CHAR_BASE - 0x10u) + (uint32_t)i * CHAR_STRIDE;
+            sb_(cobj + 0x10u, 1u);   /* Level = 1 */
+            sw_(cobj + 0x18u, 0u);   /* EXP = 0 */
+            sh_(cobj + 0x320u, 0u);  /* level-up sub-accumulator */
+            /* Restore base stat registers (cobj+0x24..0x3C) */
+            for (int k = 0; k < 7; k++)
+                sw_(cobj + 0x24u + (uint32_t)k * 4u, s_lv1_base[i][k]);
+            /* Clear accumulated C.Core stat bonuses (cobj+0x94..0x9E) */
+            for (int k = 0; k < 6; k++)
+                sh_(cobj + 0x94u + (uint32_t)k * 2u, 0u);
+            /* Recompute final stats immediately with cached equipment sums (fn_0028bbb0) */
+            int32_t mhp = (int32_t)s_lv1_base[i][0] + (int32_t)gw(cobj + 0x44u);
+            int32_t mtp = (int32_t)s_lv1_base[i][1] + (int32_t)gw(cobj + 0x48u);
+            if (mhp < 1) mhp = 1; else if (mhp > 9999) mhp = 9999;
+            if (mtp < 1) mtp = 1; else if (mtp > 999)  mtp = 999;
+            sw_(cobj + 0x64u, (uint32_t)mhp);
+            sw_(cobj + 0x68u, (uint32_t)mtp);
+            sw_(cobj + 0x1Cu, (uint32_t)mhp); /* Cur HP */
+            sw_(cobj + 0x20u, (uint32_t)mtp); /* Cur TP */
+            for (int k = 0; k < 5; k++) {
+                int32_t v = (int32_t)(s_lv1_base[i][2 + k] / 10u) + (int32_t)gw(cobj + 0x4Cu + (uint32_t)k * 4u);
+                if (v < 1) v = 1; else if (v > 9999) v = 9999;
+                sw_(cobj + 0x6Cu + (uint32_t)k * 4u, (uint32_t)v);
+            }
+        }
+        set_toast("All 7 reset to true Lv.1 base stats!");
+        break;
+    }
+#endif
     case ACT_ADD_GALD: {
         uint32_t g = gw(ADDR_GALD) + 100000u;
         if (g > 9999999u) g = 9999999u;
@@ -1045,8 +1134,13 @@ void toa_overlay_tick(void)
 
     if (f & CHEAT_MAX_GALD)  sw_(ADDR_GALD, 9999999u);
     if (f & CHEAT_MAX_GRADE) sw_(ADDR_GRADE, 0x0098967Fu);
-    if (s_cheats.hair_mode == 1) sb_(ADDR_LUKE_HAIR, 0x80u);
-    else if (s_cheats.hair_mode == 2) sb_(ADDR_LUKE_HAIR, 0xA0u);
+    if (s_cheats.hair_mode == 1 || s_cheats.hair_mode == 2) {
+        if (!s_hair_orig_saved) {
+            s_hair_orig_val = gb(ADDR_LUKE_HAIR);
+            s_hair_orig_saved = 1;
+        }
+        sb_(ADDR_LUKE_HAIR, s_cheats.hair_mode == 1 ? 0x80u : 0xA0u);
+    }
 
     if (slow_tick) {
         if (f & CHEAT_MAX_RECIPE) {
@@ -1087,6 +1181,58 @@ void toa_overlay_tick(void)
         }
     }
 
+    if (f & CHEAT_1HP_PARTY) {
+        if (!s_party_1hp_saved) {
+            int any_valid = 0;
+            for (int i = 0; i < NUM_CHARS; i++) {
+                uint32_t b = ADDR_CHAR_BASE + (uint32_t)i * CHAR_STRIDE;
+                uint32_t mhp = gw(b + OFF_MAX_HP);
+                uint32_t hp  = gw(b + OFF_HP);
+                uint32_t hp2 = gw(b + OFF_HP2);
+                s_party_1hp_backup[i]  = hp;
+                s_party_1hp_backup2[i] = hp2;
+                if (mhp > 0u && mhp <= 99999u) any_valid = 1;
+            }
+            if (rc_overlay_current == 1) {
+                uint32_t bmgr = gw(ADDR_BTL_MGR_PTR);
+                if (is_valid_ram_ptr(bmgr)) {
+                    for (uint32_t p = 0; p < 4u; p++) {
+                        uint8_t cid = gb(ADDR_PARTY_SLOTS + p);
+                        if (cid < 1u || cid > (uint8_t)NUM_CHARS) continue;
+                        uint32_t actor = bmgr + 0x99070u + p * 11536u;
+                        if (!is_valid_ram_ptr(actor) || gb(actor + 587u) < 3u) continue;
+                        uint32_t stats = gw(actor + 44u);
+                        if (!is_valid_ram_ptr(stats)) continue;
+                        uint32_t bhp = gw(stats + 4u);
+                        if (bhp <= 99999u) {
+                            s_party_1hp_backup[cid - 1u]  = bhp;
+                            s_party_1hp_backup2[cid - 1u] = bhp;
+                        }
+                    }
+                }
+            }
+            if (any_valid) s_party_1hp_saved = 1;
+        }
+        for (int i = 0; i < NUM_CHARS; i++) {
+            uint32_t b = ADDR_CHAR_BASE + (uint32_t)i * CHAR_STRIDE;
+            uint32_t hp = gw(b + OFF_HP);
+            if (hp > 1u && hp <= 99999u) { sw_(b + OFF_HP, 1u); sw_(b + OFF_HP2, 1u); }
+        }
+        if (rc_overlay_current == 1) {
+            uint32_t bmgr = gw(ADDR_BTL_MGR_PTR);
+            if (is_valid_ram_ptr(bmgr)) {
+                for (uint32_t p = 0; p < 4u; p++) {
+                    uint32_t actor = bmgr + 0x99070u + p * 11536u;
+                    if (!is_valid_ram_ptr(actor) || gb(actor + 587u) < 3u) continue;
+                    uint32_t stats = gw(actor + 44u);
+                    if (!is_valid_ram_ptr(stats)) continue;
+                    int32_t hp = (int32_t)gw(stats + 4u);
+                    if (hp > 1 && hp <= 99999) sw_(stats + 4u, 1u);
+                }
+            }
+        }
+    }
+
     if ((f & CHEAT_1HP_ENEMY) && rc_overlay_current == 1) {
         uint32_t bmgr = gw(ADDR_BTL_MGR_PTR);
         if (is_valid_ram_ptr(bmgr)) {
@@ -1104,6 +1250,39 @@ void toa_overlay_tick(void)
             }
         }
     }
+}
+
+static void restore_party_1hp(void)
+{
+    if (!s_party_1hp_saved || !hle_ram) return;
+    for (int i = 0; i < NUM_CHARS; i++) {
+        uint32_t b = ADDR_CHAR_BASE + (uint32_t)i * CHAR_STRIDE;
+        uint32_t mhp = gw(b + OFF_MAX_HP);
+        uint32_t rhp = s_party_1hp_backup[i];
+        uint32_t rhp2 = s_party_1hp_backup2[i];
+        if (mhp > 0u && mhp <= 99999u) {
+            if (rhp > mhp) rhp = mhp;
+            if (rhp2 > mhp) rhp2 = mhp;
+            sw_(b + OFF_HP, rhp);
+            sw_(b + OFF_HP2, rhp2);
+        }
+    }
+    if (rc_overlay_current == 1) {
+        uint32_t bmgr = gw(ADDR_BTL_MGR_PTR);
+        if (is_valid_ram_ptr(bmgr)) {
+            for (uint32_t p = 0; p < 4u; p++) {
+                uint8_t cid = gb(ADDR_PARTY_SLOTS + p);
+                if (cid < 1u || cid > (uint8_t)NUM_CHARS) continue;
+                uint32_t actor = bmgr + 0x99070u + p * 11536u;
+                if (!is_valid_ram_ptr(actor) || gb(actor + 587u) < 3u) continue;
+                uint32_t stats = gw(actor + 44u);
+                if (!is_valid_ram_ptr(stats)) continue;
+                uint32_t rhp = s_party_1hp_backup[cid - 1u];
+                if (rhp <= 99999u) sw_(stats + 4u, rhp);
+            }
+        }
+    }
+    s_party_1hp_saved = 0;
 }
 
 void toa_overlay_toggle(void)
@@ -1183,6 +1362,17 @@ void toa_overlay_input(uint32_t btn)
             const CheatItem *it = &s_cheat_items[s_cheat_cur];
             if (it->flag) {
                 s_cheats.flags ^= it->flag;
+                if (it->flag == CHEAT_1HP_PARTY) {
+                    if (s_cheats.flags & CHEAT_1HP_PARTY) {
+                        s_cheats.flags &= ~(CHEAT_INF_HP | CHEAT_GOD_STATS);
+                        s_party_1hp_saved = 0;
+                    } else {
+                        restore_party_1hp();
+                    }
+                } else if ((it->flag & (CHEAT_INF_HP | CHEAT_GOD_STATS)) && (s_cheats.flags & it->flag)) {
+                    s_cheats.flags &= ~CHEAT_1HP_PARTY;
+                    s_party_1hp_saved = 0;
+                }
                 save_cheats();
                 if (s_cheats.flags & it->flag) s_sync_div = 29; /* apply slow-tick QoL on next frame */
                 set_toast((s_cheats.flags & it->flag) ? "Enabled!" : "Disabled");
@@ -1537,7 +1727,11 @@ static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
         {"Banco de Guardado (400 Ran.)",  "Alterna 8 tarjetas virtuales (50 ranuras c/u; B1=defecto)"},
         {"100% Botín y Robo",             "Garantiza caída de objetos y 100% de éxito al robar"},
         {"1 Golpe KO (Enemigos 1 PV)",    "Reduce todos los enemigos vivos en batalla a 1 PV"},
+        {"Grupo a 1 PV (Restaura al OFF)","Reduce el grupo vivo a 1 PV; restaura PV al desactivar"},
         {"Objetos IA Rápidos",            "Elimina la espera y recarga de objetos pedidos a la IA"},
+#if TOA_EXPANDED_AI_ITEMS_HOOK
+        {"Objetos IA Ampliados (Vida)",   "La IA usa Bot. Vida/Panacea/Piedra y Geles avanzados"},
+#endif
         {"Todos Equipan Tutti",           "Permite que varios personajes equipen Tutti a la vez"},
         {"Modo Batalla Solo (Líder)",     "Combate solo con el Puesto 1; restaura el grupo al salir"},
         {"Cambiar Grupo: Puesto 1",       "Cambia el personaje (incl. Asch) en el Puesto 1"},
@@ -1555,6 +1749,10 @@ static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
         {"Peinado de Luke",               "Alterna Normal / Pelo Largo / Pelo Corto en vivo"},
         {"Curar Grupo Completo (PV+PT)",  "Un uso: restaura PV y PT al máximo a los 7 personajes"},
         {"+10.000 EXP (Todo el Grupo)",   "Un uso: añade 10.000 EXP a los 7 personajes"},
+#if TOA_LEVEL1_RESET_CHEATS
+        {"Reiniciar a Nv.1 (Mant. Stats)","Un uso: Nv.1 y 0 EXP a los 7; mantiene stats para Tutti"},
+        {"Reiniciar a Nv.1 (Stats Base)", "Un uso: reinicio real a Nv.1 (EXP, stats base y Núcleos)"},
+#endif
         {"+100.000 Gald",                 "Un uso: añade 100.000 Gald"},
         {"Rellenar Geles y Objetos (x15)","Un uso: pone todos los Geles, Botellas y Hierbas en 15"},
         {"Rellenar Ingredientes (x15)",   "Un uso: pone todos los ingredientes de cocina en 15"},
@@ -1575,7 +1773,11 @@ static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
         {"Banque Sauvegarde (400 Empl.)", "Alterne 8 cartes mémoire virtuelles (50 empl. chacune)"},
         {"100% Butin & Vol",              "Garantit les objets ennemis et 100% de réussite au vol"},
         {"KO en 1 Coup (Ennemis 1 PV)",   "Réduit tous les ennemis en combat à 1 PV"},
+        {"Groupe à 1 PV (Restaure OFF)",  "Met le groupe vivant à 1 PV ; restaure les PV sur OFF"},
         {"Objets IA Instantanés",        "Supprime le délai et temps de recharge des objets IA"},
+#if TOA_EXPANDED_AI_ITEMS_HOOK
+        {"Objets IA Étendus (Vie/Gels)",  "L'IA utilise Fioles de Vie/Panacée et Gels avancés"},
+#endif
         {"Tutti Équipable par Tous",      "Permet à plusieurs alliés d'équiper Tutti en même temps"},
         {"Combat Solo (Chef Uniquement)", "Combats en solo avec Empl. 1 ; rétablit le groupe après"},
         {"Groupe : Emplacement 1 (Chef)", "Change le personnage (incl. Asch) en Emplacement 1"},
@@ -1593,6 +1795,10 @@ static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
         {"Coiffure de Luke",              "Alterne Normal / Cheveux Longs / Cheveux Courts"},
         {"Soin Complet Groupe (PV+PT)",   "Action : restaure tous les PV/PT des 7 personnages"},
         {"+10 000 EXP (Tout le Groupe)",  "Action : ajoute 10 000 EXP aux 7 personnages"},
+#if TOA_LEVEL1_RESET_CHEATS
+        {"Reset Nv.1 (Garder Stats)",     "Action : Nv.1 & 0 EXP aux 7 ; garde les stats pour Tutti"},
+        {"Reset Nv.1 (Stats de Base)",    "Action : vrai reset Nv.1 (EXP, stats de base & Noyaux C.)"},
+#endif
         {"+100 000 Gald",                "Action : ajoute 100 000 Gald"},
         {"Remplir Gels & Objets (x15)",   "Action : met tous les Gels, Fioles et Herbes à 15"},
         {"Remplir Ingrédients (x15)",     "Action : met tous les ingrédients de cuisine à 15"},
@@ -1613,7 +1819,11 @@ static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
         {"Speicherbank (400 Plätze)",     "Wechselt 8 virtuelle Speicherkarten (je 50 Plätze)"},
         {"100% Beute & Stehlen",          "Garantiert Gegner-Drops & 100% Stehl-Erfolg"},
         {"1-Hit KO (Gegner 1 KP)",        "Setzt alle lebenden Gegner im Kampf auf 1 KP"},
+        {"Gruppe 1 KP (Stellt bei AUS)",  "Setzt lebende Gruppe auf 1 KP; stellt KP bei AUS her"},
         {"Smarte KI-Items (Kein Verzug)", "Überspringt KI-Item-Wartezeit & Abklingzeit"},
+#if TOA_EXPANDED_AI_ITEMS_HOOK
+        {"Erweiterte KI-Items (Leben)",   "KI nutzt Lebens-/Allheiltrank & starke/Gruppen-Gele"},
+#endif
         {"Alle Können Tutti Ausrüsten",   "Erlaubt mehreren Gruppenmitgliedern Tutti gleichzeitig"},
         {"Solo-Kampfmodus (Nur Anführer)","Kämpfe allein als Platz 1; Gruppe danach wiederhergestellt"},
         {"Gruppe Tauschen: Platz 1",      "Wechselt Charakter (inkl. Asch) auf Kampfplatz 1"},
@@ -1631,6 +1841,10 @@ static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
         {"Lukes Frisur",                  "Wechselt Normal / Langhaar / Kurzhaar live"},
         {"Volle Gruppenheilung (KP+TP)",  "Einmalig: stellt KP & TP aller 7 voll wieder her"},
         {"+10.000 EP (Alle)",             "Einmalig: fügt allen 7 Charakteren 10.000 EP hinzu"},
+#if TOA_LEVEL1_RESET_CHEATS
+        {"Reset auf Lv.1 (Werte Beh.)",   "Einmalig: Lv.1 & 0 EP für alle 7; behält Werte für Tutti"},
+        {"Reset auf Lv.1 (Basiswerte)",   "Einmalig: echter Lv.1-Reset (EP, Basiswerte & Kern-Boni)"},
+#endif
         {"+100.000 Gald",                 "Einmalig: fügt 100.000 Gald hinzu"},
         {"Gele & Werkzeuge Auffüllen x15","Einmalig: setzt alle Gele, Flaschen & Kräuter auf 15"},
         {"Kochzutaten Auffüllen (x15)",   "Einmalig: setzt alle Kochzutaten auf 15"},
@@ -1651,7 +1865,11 @@ static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
         {"Banco Salvataggi (400 Slot)",   "Alterna 8 memory card virtuali (50 slot ciascuna)"},
         {"100% Drop & Furto",             "Garantisce oggetti dai nemici e 100% furto riuscito"},
         {"KO in 1 Colpo (Nemici 1 PV)",   "Porta tutti i nemici vivi in battaglia a 1 PV"},
+        {"Gruppo a 1 PV (Ripristina OFF)","Porta il gruppo vivo a 1 PV; ripristina i PV su OFF"},
         {"Oggetti IA Istantanei",        "Salta attesa e ricarica degli oggetti chiesti all'IA"},
+#if TOA_EXPANDED_AI_ITEMS_HOOK
+        {"Oggetti IA Estesi (Vita/Gel)",  "L'IA usa Fiale Vita/Panacea/Pietra e Gel avanzati"},
+#endif
         {"Tutti Equipaggiano Tutti",      "Permette a più membri del gruppo di equipaggiare Tutti"},
         {"Modalità Solo (Solo Leader)",   "Combatti solo con Slot 1; ripristina il gruppo dopo"},
         {"Cambia Gruppo: Slot 1 (Leader)","Cambia personaggio (incl. Asch) nello Slot 1"},
@@ -1669,6 +1887,10 @@ static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
         {"Capelli di Luke",               "Alterna Normale / Capelli Lunghi / Capelli Corti"},
         {"Cura Completa Gruppo (PV+PT)",  "Azione: ripristina PV e PT al massimo per tutti e 7"},
         {"+10.000 ESP (Tutto il Gruppo)", "Azione: aggiunge 10.000 ESP a tutti e 7 i personaggi"},
+#if TOA_LEVEL1_RESET_CHEATS
+        {"Reset a Lv.1 (Mantieni Stat)",  "Azione: Lv.1 e 0 ESP ai 7; mantiene le stat per Tutti"},
+        {"Reset a Lv.1 (Stat di Base)",   "Azione: vero reset Lv.1 (ESP, stat base e bonus Nuclei)"},
+#endif
         {"+100.000 Gald",                 "Azione: aggiunge 100.000 Gald"},
         {"Riempi Gel e Strumenti (x15)",  "Azione: imposta tutti i Gel, Fiale ed Erbe a 15"},
         {"Riempi Ingredienti (x15)",      "Azione: imposta tutti gli ingredienti di cucina a 15"},
@@ -1689,7 +1911,11 @@ static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
         {"Banco de Saves (400 Slots)",    "Alterna 8 memory cards virtuais (50 slots cada; B1=padrão)"},
         {"100% Drop e Roubo",             "Garante queda de itens inimigos e 100% de roubo"},
         {"KO em 1 Golpe (Inimigos 1 HP)", "Reduz todos os inimigos vivos em batalha para 1 HP"},
+        {"Grupo 1 HP (Restaura no OFF)",  "Deixa o grupo vivo com 1 HP; restaura HP ao desligar"},
         {"Itens IA Rápidos (Sem Atraso)", "Remove espera e recarga dos itens pedidos à IA"},
+#if TOA_EXPANDED_AI_ITEMS_HOOK
+        {"Itens IA Expandidos (Vida/Gel)","IA usa Frasco Vida/Panaceia/Pedra e Géis avançados"},
+#endif
         {"Todos Equipam Tutti",           "Permite vários personagens equiparem Tutti ao mesmo tempo"},
         {"Modo Batalha Solo (Líder)",     "Lute solo com o Slot 1; grupo restaurado ao terminar"},
         {"Trocar Grupo: Slot 1 (Líder)",  "Alterna qualquer personagem (incl. Asch) no Slot 1"},
@@ -1707,6 +1933,10 @@ static const char *s_cheat_i18n[5][NUM_CHEAT_ITEMS][2] = {
         {"Cabelo do Luke",                "Alterna Normal / Cabelo Longo / Cabelo Curto ao vivo"},
         {"Curar Grupo Completo (HP+TP)",  "Ação: restaura HP e TP completos para os 7 personagens"},
         {"+10.000 EXP (Todo o Grupo)",    "Ação: adiciona 10.000 EXP para os 7 personagens"},
+#if TOA_LEVEL1_RESET_CHEATS
+        {"Resetar p/ Nv.1 (Manter Stat)", "Ação: Nv.1 e 0 EXP nos 7; mantém status para Tutti"},
+        {"Resetar p/ Nv.1 (Status Base)", "Ação: reset real p/ Nv.1 (EXP, status base e Núcleos)"},
+#endif
         {"+100.000 Gald",                 "Ação: adiciona 100.000 Gald"},
         {"Encher Géis e Itens (x15)",     "Ação: define todos os Géis, Frascos e Ervas para 15"},
         {"Encher Ingredientes (x15)",     "Ação: define todos os ingredientes de cozinha para 15"},
@@ -2449,16 +2679,206 @@ void __wrap_ov1_fn_0064cbf0(R5900Ctx *c)
 
 extern void __real_ov1_fn_0067bc70(R5900Ctx *c);
 
-/* Smart AI Items (No Delay): skips the 180-frame (3s) AI item request countdown
- * and global battle item cooldown (bmgr+8792) without touching Item Thrower or
- * in-game Strategy -> Items settings. */
+#if TOA_EXPANDED_AI_ITEMS_HOOK
+static int ai_has_item(uint32_t id)
+{
+    return (id >= 1u && id <= 42u && gb(0x006D2C3Fu + id) > 0u);
+}
+
+static void ai_exec_item(uint32_t s4, uint32_t user, uint32_t target, uint32_t item_id)
+{
+    /* Exact body of ov1_fn_0065ed00(user, target, item_id) */
+    sw_(user + 0x22Cu, target);
+    sh_(user + 0x226u, (uint16_t)item_id);
+    sb_(user + 0x224u, 1u);
+    sb_(user + 0x225u, 0u);
+    sw_(user + 0x228u, 0u);
+    sw_(s4 + 12u, (s_cheats.flags & CHEAT_SMART_ITEMS) ? 30u : 180u);
+}
+
+/* Expanded AI Items: allows AI teammates (respecting Strategy -> Items) to use
+ * Life Bottles on KO'd allies, Specific/Treat on party-wide low HP, Lemon/Melange/
+ * Miracle/Pineapple Gels, Stone Bottles, and Panacea Bottles as status fallback. */
+static int try_expanded_ai_item(uint32_t s4, uint32_t gp)
+{
+    if (gp < 0x00100000u || gp >= HLE_RAM_SIZE) return 0;
+    if (s4 < 0x00100000u || s4 >= HLE_RAM_SIZE - 24u) return 0;
+    if (gw(s4 + 8u) != 0u || gw(s4 + 12u) != 0u) return 0;
+    uint32_t bmgr = gw(gp - 19984u);
+    if (bmgr < 0x00100000u || bmgr >= HLE_RAM_SIZE - 0x000B0000u) return 0;
+    if (gw(bmgr + 0x233Cu) != 0u) return 0;
+    if (gw(bmgr + 0x2280u) & ((1u << 14) | (1u << 3))) return 0;
+    if (gw(bmgr + 0x224Cu) < 120u) return 0;
+    if (gw(bmgr + 0x2258u) != 0u) return 0;
+
+    uint32_t n = gb(bmgr + 0x2290u);
+    if (n == 0u) return 0;
+    if (n > 4u) n = 4u;
+
+    uint32_t act[4], hp[4], mhp[4], tp[4], mtp[4], st[4];
+    uint8_t  strat[4], ai_ok[4];
+    for (uint32_t i = 0; i < n; i++) {
+        act[i] = 0u; hp[i] = 0u; mhp[i] = 0u; tp[i] = 0u; mtp[i] = 0u; st[i] = 0u;
+        strat[i] = 0u; ai_ok[i] = 0u;
+        uint32_t slot = gb(bmgr + 0x2292u + i);
+        uint32_t a = bmgr + 0x99070u + slot * 0x2D10u;
+        if (a < 0x00100000u || a >= HLE_RAM_SIZE - 0x300u) continue;
+        uint32_t stats = gw(a + 0x2Cu);
+        if (stats < 0x00100000u || stats >= HLE_RAM_SIZE - 0x20u) continue;
+        act[i]   = a;
+        hp[i]    = gw(stats + 4u);
+        tp[i]    = gw(stats + 8u);
+        mhp[i]   = gw(stats + 12u);
+        mtp[i]   = gw(stats + 16u);
+        strat[i] = gb(a + 0x37u); /* 0=No, 1=HP, 2=TP, 3=Status, 4=All */
+        uint32_t so = gw(a + 0x30u);
+        if (so >= 0x00100000u && so < HLE_RAM_SIZE - 0x80u)
+            st[i] = gw(so + 0x58u) | gw(so + 0x60u);
+        if (gb(a + 0x224u) != 0u) return 0; /* wait if an ally is already mid-item animation */
+        ai_ok[i] = ((gb(a + 0x249u) & 7u) == 2u &&
+                    gb(a + 0x24Bu) >= 3u &&
+                    hp[i] > 0u) ? 1u : 0u;
+    }
+
+    /* Helper lambda-style lookup for an eligible AI user */
+    uint32_t user = 0u;
+    /* 1. Revive KO'd ally with Life Bottle (ID 17) */
+    if (ai_has_item(17u)) {
+        for (uint32_t t = 0; t < n; t++) {
+            if (act[t] && mhp[t] > 0u && hp[t] == 0u) {
+                for (uint32_t u = 0; u < n; u++) {
+                    if (ai_ok[u] && (strat[u] == 1u || strat[u] == 4u)) {
+                        ai_exec_item(s4, act[u], act[t], 17u);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Party-wide low HP: Treat (ID 8, 60%) or Specific (ID 7, 30%) */
+    if (ai_has_item(8u) || ai_has_item(7u)) {
+        uint32_t low45 = 0u, low35 = 0u;
+        for (uint32_t t = 0; t < n; t++) {
+            if (act[t] && mhp[t] > 0u && hp[t] > 0u) {
+                uint32_t pct = (hp[t] * 100u) / mhp[t];
+                if (pct < 45u) low45++;
+                if (pct < 35u) low35++;
+            }
+        }
+        if (low45 >= 2u) {
+            uint32_t id = (low35 >= 2u && ai_has_item(8u)) ? 8u :
+                          (ai_has_item(7u) ? 7u : (ai_has_item(8u) ? 8u : 0u));
+            if (id) {
+                for (uint32_t u = 0; u < n; u++) {
+                    if (ai_ok[u] && (strat[u] == 1u || strat[u] == 4u)) {
+                        ai_exec_item(s4, act[u], act[u], id);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 3. Single-target critical/low HP (Lemon/Apple/Melange/Miracle Gel) */
+    {   int best_t = -1; uint32_t best_pct = 35u;
+        for (uint32_t t = 0; t < n; t++) {
+            if (act[t] && mhp[t] > 0u && hp[t] > 0u) {
+                uint32_t pct = (hp[t] * 100u) / mhp[t];
+                if (pct < best_pct) { best_pct = pct; best_t = (int)t; }
+            }
+        }
+        if (best_t >= 0) {
+            uint32_t tp_pct = (mtp[best_t] > 0u) ? ((tp[best_t] * 100u) / mtp[best_t]) : 100u;
+            uint32_t id = 0u;
+            if (best_pct < 25u && tp_pct < 25u) {
+                if (ai_has_item(6u)) id = 6u;
+                else if (ai_has_item(5u)) id = 5u;
+            }
+            if (!id && best_pct < 30u) {
+                if (ai_has_item(2u)) id = 2u;
+                else if (ai_has_item(1u)) id = 1u;
+                else if (ai_has_item(5u)) id = 5u;
+                else if (ai_has_item(6u)) id = 6u;
+            }
+            if (!id) {
+                if (ai_has_item(1u)) id = 1u;
+                else if (ai_has_item(2u)) id = 2u;
+            }
+            if (id) {
+                user = (ai_ok[best_t] && (strat[best_t] == 1u || strat[best_t] == 4u)) ? act[best_t] : 0u;
+                if (!user) {
+                    for (uint32_t u = 0; u < n; u++)
+                        if (ai_ok[u] && (strat[u] == 1u || strat[u] == 4u)) { user = act[u]; break; }
+                }
+                if (user) { ai_exec_item(s4, user, act[best_t], id); return 1; }
+            }
+        }
+    }
+
+    /* 4. Status ailment cure (specific bottle or Panacea Bottle ID 20 fallback) */
+    for (uint32_t t = 0; t < n; t++) {
+        if (act[t] && hp[t] > 0u && (st[t] & 0x7Eu)) {
+            uint32_t id = 0u;
+            if ((st[t] & 0x08u) && ai_has_item(13u)) id = 13u; /* Stone */
+            else if ((st[t] & 0x04u) && ai_has_item(12u)) id = 12u; /* Paralysis */
+            else if ((st[t] & 0x40u) && ai_has_item(16u)) id = 16u; /* Virus */
+            else if ((st[t] & 0x10u) && ai_has_item(14u)) id = 14u; /* Seal */
+            else if ((st[t] & 0x20u) && ai_has_item(15u)) id = 15u; /* Weak */
+            else if ((st[t] & 0x02u) && ai_has_item(11u)) id = 11u; /* Poison */
+            if (!id && ai_has_item(20u)) id = 20u; /* Panacea Bottle */
+            if (id) {
+                user = (ai_ok[t] && (strat[t] == 3u || strat[t] == 4u)) ? act[t] : 0u;
+                if (!user) {
+                    for (uint32_t u = 0; u < n; u++)
+                        if (ai_ok[u] && (strat[u] == 3u || strat[u] == 4u)) { user = act[u]; break; }
+                }
+                if (user) { ai_exec_item(s4, user, act[t], id); return 1; }
+            }
+        }
+    }
+
+    /* 5. Single-target low TP (Pineapple/Orange/Melange/Miracle Gel) */
+    {   int best_t = -1; uint32_t best_pct = 20u;
+        for (uint32_t t = 0; t < n; t++) {
+            if (act[t] && hp[t] > 0u && mtp[t] > 0u) {
+                uint32_t pct = (tp[t] * 100u) / mtp[t];
+                if (pct < best_pct) { best_pct = pct; best_t = (int)t; }
+            }
+        }
+        if (best_t >= 0) {
+            uint32_t id = 0u;
+            if (best_pct < 15u) {
+                if (ai_has_item(4u)) id = 4u;
+                else if (ai_has_item(3u)) id = 3u;
+                else if (ai_has_item(5u)) id = 5u;
+                else if (ai_has_item(6u)) id = 6u;
+            } else {
+                if (ai_has_item(3u)) id = 3u;
+                else if (ai_has_item(4u)) id = 4u;
+            }
+            if (id) {
+                user = (ai_ok[best_t] && (strat[best_t] == 2u || strat[best_t] == 4u)) ? act[best_t] : 0u;
+                if (!user) {
+                    for (uint32_t u = 0; u < n; u++)
+                        if (ai_ok[u] && (strat[u] == 2u || strat[u] == 4u)) { user = act[u]; break; }
+                }
+                if (user) { ai_exec_item(s4, user, act[best_t], id); return 1; }
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
+/* Smart AI Items (No Delay) + Expanded AI Items (Life/Gels) */
 void __wrap_ov1_fn_0067bc70(R5900Ctx *c)
 {
-#if TOA_SMART_ITEMS_HOOK
     if (!s_loaded) load_state();
+    uint32_t s4 = (uint32_t)c->r[4].d[0];
+    uint32_t gp = (uint32_t)c->r[28].d[0];
+#if TOA_SMART_ITEMS_HOOK
     if ((s_cheats.flags & CHEAT_SMART_ITEMS) && hle_ram) {
-        uint32_t s4 = (uint32_t)c->r[4].d[0];
-        uint32_t gp = (uint32_t)c->r[28].d[0];
         if (gp >= 0x00100000u && gp < HLE_RAM_SIZE) {
             uint32_t bmgr = gw(gp - 19984u);
             if (bmgr >= 0x00100000u && bmgr < HLE_RAM_SIZE - 8796u) {
@@ -2469,15 +2889,25 @@ void __wrap_ov1_fn_0067bc70(R5900Ctx *c)
             if (gw(s4 + 8u) > 1u) sw_(s4 + 8u, 1u);
             if (gw(s4 + 12u) > 15u) sw_(s4 + 12u, 15u);
         }
-        __real_ov1_fn_0067bc70(c);
+    }
+#endif
+#if TOA_EXPANDED_AI_ITEMS_HOOK
+    if ((s_cheats.flags & CHEAT_EXPANDED_AI_ITEMS) && hle_ram) {
+        if (try_expanded_ai_item(s4, gp)) {
+            c->r[2].d[0] = 1ull;
+            return;
+        }
+    }
+#endif
+    __real_ov1_fn_0067bc70(c);
+#if TOA_SMART_ITEMS_HOOK
+    if ((s_cheats.flags & CHEAT_SMART_ITEMS) && hle_ram) {
         if (s4 >= 0x00100000u && s4 < HLE_RAM_SIZE - 24u) {
             if (gw(s4 + 8u) > 1u) sw_(s4 + 8u, 1u);
             if (gw(s4 + 12u) > 15u) sw_(s4 + 12u, 15u);
         }
-        return;
     }
 #endif
-    __real_ov1_fn_0067bc70(c);
 }
 
 #ifndef TOA_MULTI_TUTTI_HOOK

@@ -153,23 +153,148 @@ extern volatile int g_toa_auto_advance;
 extern volatile uint64_t g_voice_adv_arm_frame;
 extern int rc_overlay_current;
 
+#ifndef TOA_WAVE27_PAD_EDGE_LATCH
+#define TOA_WAVE27_PAD_EDGE_LATCH 1 /* Scan full sceCtrl ring buffer by timeStamp so quick Cross/Circle taps between <60 FPS frames never drop */
+#endif
+#ifndef TOA_WAVE30_TITLE_RESET_COMBO
+#define TOA_WAVE30_TITLE_RESET_COMBO 1 /* Hold L + R + Start + Select (~0.5s) -> native CTO7APP Return to Title Screen (State 1) */
+#endif
+#if TOA_WAVE30_TITLE_RESET_COMBO
+static uint64_t g_sr_last_frame = ~0ull;
+static uint32_t g_sr_hold_frames = 0u;
+static int g_sr_latched = 0;
+#endif
+#if TOA_WAVE27_PAD_EDGE_LATCH
+static uint64_t g_ctrl_last_ts = 0ull;
+static uint32_t g_ctrl_prev_hw = 0u;
+static uint32_t g_ctrl_prev_delivered = 0u;
+static uint32_t g_ctrl_next_latch = 0u;
+static uint64_t g_ctrl_frame_id = ~0ull;
+static uint32_t g_ctrl_frame_rising = 0u;
+static uint32_t g_ctrl_frame_suppress = 0u;
+#endif
+
 uint16_t svc_pad_vita_read(uint8_t sticks[4])
 {
     if (!g_init) svc_pad_vita_init();
     /* Always peek hardware buttons/sticks fresh on every scePadRead (~5us); throttle touch panels to once per hle_frame */
     SceCtrlData c;
     memset(&c, 0, sizeof c);
+#if TOA_WAVE27_PAD_EDGE_LATCH
+    SceCtrlData cbuf[16];
+    int r = sceCtrlPeekBufferPositive(0, cbuf, 16);
+    if (r > 0) {
+        if (r > 16) r = 16;
+        int latest_i = 0;
+        for (int i = 1; i < r; i++) {
+            if (cbuf[i].timeStamp > cbuf[latest_i].timeStamp) latest_i = i;
+        }
+        c = cbuf[latest_i];
+        if (g_ctrl_last_ts == 0ull) {
+            g_ctrl_last_ts = c.timeStamp;
+            g_ctrl_prev_hw = c.buttons;
+            g_ctrl_frame_id = hle_frame;
+            g_ctrl_frame_rising = 0u;
+            g_ctrl_frame_suppress = 0u;
+        } else if (hle_frame != g_ctrl_frame_id) {
+            int idx[16], n_new = 0;
+            for (int i = 0; i < r; i++) {
+                if (cbuf[i].timeStamp > g_ctrl_last_ts) idx[n_new++] = i;
+            }
+            for (int i = 1; i < n_new; i++) {
+                int key = idx[i], j = i - 1;
+                while (j >= 0 && cbuf[idx[j]].timeStamp > cbuf[key].timeStamp) {
+                    idx[j + 1] = idx[j];
+                    j--;
+                }
+                idx[j + 1] = key;
+            }
+            uint32_t rising = g_ctrl_next_latch;
+            g_ctrl_next_latch = 0u;
+            uint32_t saw_zero = 0u;
+            for (int k = 0; k < n_new; k++) {
+                uint32_t b = cbuf[idx[k]].buttons;
+                saw_zero |= ~b;
+                rising |= (b & ~g_ctrl_prev_hw);
+                g_ctrl_prev_hw = b;
+            }
+            if (n_new > 0) g_ctrl_last_ts = cbuf[idx[n_new - 1]].timeStamp;
+            const uint32_t mash_mask = SCE_CTRL_CROSS | SCE_CTRL_CIRCLE | SCE_CTRL_TRIANGLE | SCE_CTRL_SQUARE;
+            uint32_t remash = g_ctrl_prev_delivered & saw_zero & rising & mash_mask;
+            g_ctrl_frame_suppress = remash;
+            g_ctrl_next_latch = remash;
+            g_ctrl_frame_rising = rising & ~remash;
+            g_ctrl_frame_id = hle_frame;
+        }
+        c.buttons = (c.buttons | g_ctrl_frame_rising) & ~g_ctrl_frame_suppress;
+    }
+#else
     int r = sceCtrlPeekBufferPositive(0, &c, 1);
+#endif
     SvcCtrlSample s = {c.buttons, c.lx, c.ly, c.rx, c.ry, r > 0};
     g_raw = r > 0 ? c.buttons : 0;
 
+#if TOA_WAVE30_TITLE_RESET_COMBO
+    const uint32_t sr_mask = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_START | SCE_CTRL_SELECT;
+    int soft_reset = (r > 0 && (c.buttons & sr_mask) == sr_mask);
+    if (hle_frame != g_sr_last_frame) {
+        g_sr_last_frame = hle_frame;
+        if (soft_reset) {
+            if (!g_sr_latched && ++g_sr_hold_frames >= 20u) {
+                g_sr_latched = 1;
+                if (hle_ram) {
+                    uint32_t g_app = gw(0x005D7808u);
+                    if (g_app >= 0x00100000u && g_app < 0x01F00000u) {
+                        uint16_t cur_mode = gh(g_app + 0x3ACu);
+                        uint16_t state = (uint16_t)(cur_mode & 0xFFFu);
+                        if (state != 0u && state != 1u && state != 12u) {
+                            uint32_t g_btl = gw(0x005D780Cu);
+                            if (state == 8u && g_btl >= 0x00100000u && g_btl < 0x01F00000u) {
+                                /* Battle: trigger native Game Over teardown (0x00119330 -> State 12 -> Title) */
+                                hle_ram[(g_btl + 75u) & 0x01FFFFFFu] = 0u;
+                                sw_(g_btl + 40u, 1u);
+                                sw_(g_btl + 0u, 1u);
+                                LOG("SOFT_RESET: battle state=8 -> Game Over (12) -> Title\n");
+                            } else {
+                                if (state == 9u && g_btl >= 0x00100000u && g_btl < 0x01F00000u) {
+                                    /* World Map: trigger native cleanup (0x002C89F0) before State 12 */
+                                    sw_(g_btl + 76u, 1u);
+                                }
+                                /* Route through State 12 (Game Over), which runs native 0x002B42D0 teardown before Title (1) */
+                                sh_(g_app + 0x3AEu, cur_mode);
+                                sh_(g_app + 0x3ACu, 12u);
+                                LOG("SOFT_RESET: state=%u (mode=0x%04x) -> Game Over (12) -> Title\n", (unsigned)state, (unsigned)cur_mode);
+                            }
+                            hle_plat_log_flush();
+                        }
+                    }
+                }
+            }
+        } else {
+            g_sr_hold_frames = 0u;
+            g_sr_latched = 0;
+        }
+    }
+#else
+    int soft_reset = 0;
+#endif
+
 #ifndef TOA_NO_OVERLAY
     /* SELECT + L toggles the native Cheat Menu / Sidequest Tracker overlay */
-    int ovl_combo = (r > 0 && (c.buttons & (SCE_CTRL_SELECT | SCE_CTRL_LTRIGGER)) == (SCE_CTRL_SELECT | SCE_CTRL_LTRIGGER));
-    if (ovl_combo && !g_ovl_combo_prev) {
+    int ovl_held = (r > 0 && (c.buttons & (SCE_CTRL_SELECT | SCE_CTRL_LTRIGGER)) == (SCE_CTRL_SELECT | SCE_CTRL_LTRIGGER));
+#if TOA_WAVE30_TITLE_RESET_COMBO
+    if (soft_reset) {
+        if (g_toa_overlay_open) toa_overlay_toggle();
+    } else if (ovl_held && !g_ovl_combo_prev && !(c.buttons & (SCE_CTRL_START | SCE_CTRL_RTRIGGER))) {
         toa_overlay_toggle();
     }
-    g_ovl_combo_prev = ovl_combo;
+    g_ovl_combo_prev = ovl_held;
+#else
+    if (ovl_held && !g_ovl_combo_prev) {
+        toa_overlay_toggle();
+    }
+    g_ovl_combo_prev = ovl_held;
+#endif
 #endif
 
     if (g_toa_overlay_open) {
@@ -177,6 +302,12 @@ uint16_t svc_pad_vita_read(uint8_t sticks[4])
             g_ovl_last_frame = hle_frame;
             if (r > 0) toa_overlay_input(c.buttons);
         }
+#if TOA_WAVE27_PAD_EDGE_LATCH
+        g_ctrl_prev_delivered = 0u;
+        g_ctrl_next_latch = 0u;
+        g_ctrl_frame_rising = 0u;
+        g_ctrl_frame_suppress = 0u;
+#endif
         g_vita_turbo = 0;
         s.buttons = 0;
         s.lx = s.ly = s.rx = s.ry = 128;
@@ -185,6 +316,9 @@ uint16_t svc_pad_vita_read(uint8_t sticks[4])
         memcpy(sticks, g_sticks, 4);
         return g_mask;
     }
+#if TOA_WAVE27_PAD_EDGE_LATCH
+    g_ctrl_prev_delivered = (r > 0) ? c.buttons : 0u;
+#endif
 
     /* Track physical user presses so manual skips never double-advance */
     if (r > 0 && (c.buttons & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE | SCE_CTRL_START | SCE_CTRL_TRIANGLE |
@@ -192,7 +326,7 @@ uint16_t svc_pad_vita_read(uint8_t sticks[4])
         g_pad_last_user_btn_frame = hle_frame;
     }
     /* Pass 40: Hold SELECT + R = Cutscene Turbo (uncap VBlank + auto-pulse Cross) */
-    int turbo = (r > 0 && (c.buttons & (SCE_CTRL_SELECT | SCE_CTRL_RTRIGGER)) == (SCE_CTRL_SELECT | SCE_CTRL_RTRIGGER));
+    int turbo = (!soft_reset && r > 0 && (c.buttons & (SCE_CTRL_SELECT | SCE_CTRL_RTRIGGER)) == (SCE_CTRL_SELECT | SCE_CTRL_RTRIGGER));
     g_vita_turbo = turbo;
     if (turbo) {
         g_voice_adv_arm_frame = 0ull;
@@ -242,6 +376,12 @@ uint16_t svc_pad_vita_read(uint8_t sticks[4])
     if (r > 0 && rc_overlay_current != 1) {
         if (c.rx < 84)       zb |= PAD_H_REAR_TL;
         else if (c.rx > 172) zb |= PAD_H_REAR_TR;
+    }
+#endif
+#if TOA_WAVE30_TITLE_RESET_COMBO
+    /* Swallow combo buttons while held so holding L+R+Start+Select doesn't open menus/pause */
+    if (soft_reset) {
+        s.buttons &= ~sr_mask;
     }
 #endif
     g_mask = svc_pad_compose(&g_core, &s, zb, g_focus, g_sticks);
